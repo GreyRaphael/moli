@@ -7,11 +7,12 @@ use euclid::default::Size2D;
 use selectors::{
     Element as SelectorsElement, OpaqueElement,
     attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint},
-    bloom::BloomFilter,
+    bloom::{BLOOM_HASH_MASK, BloomFilter},
     matching::{ElementSelectorFlags, MatchingContext, VisitedHandlingMode},
 };
 use style::{
     Atom, LocalName, Namespace,
+    bloom::each_relevant_element_hash,
     context::{QuirksMode, SharedStyleContext},
     data::{ElementDataMut, ElementDataRef},
     dom::{LayoutIterator, TElement, TNode},
@@ -756,8 +757,9 @@ impl SelectorsElement for QueryElement<'_> {
             .is_some_and(Node::is_document)
     }
 
-    fn add_element_unique_hashes(&self, _: &mut BloomFilter) -> bool {
-        false
+    fn add_element_unique_hashes(&self, filter: &mut BloomFilter) -> bool {
+        each_relevant_element_hash(*self, |hash| filter.insert_hash(hash & BLOOM_HASH_MASK));
+        true
     }
 }
 
@@ -857,5 +859,334 @@ mod tests {
         let mappings =
             exported_part_mappings("bad mapping, inner: outer, pass, :bad").collect::<Vec<_>>();
         assert_eq!(mappings, vec![("inner", "outer"), ("pass", "pass")]);
+    }
+
+    #[test]
+    fn add_element_unique_hashes_populates_relevant_hashes_and_skips_excluded_attrs() {
+        use precomputed_hash::PrecomputedHash;
+        use selectors::{Element as SelectorsElement, bloom::BLOOM_HASH_MASK, bloom::BloomFilter};
+        use style::{Atom, LocalName, Namespace, shared_lock::SharedRwLock, values::AtomIdent};
+
+        use crate::{
+            dom::native::{DomHost, NativeDom},
+            stylo::{StyloDomStyleAdapter, atoms::QueryAtomCache, query::QueryElement},
+        };
+
+        let url = url::Url::parse("https://example.test/").unwrap();
+        let mut host = DomHost::from_dom(NativeDom::new_html(url));
+        host.reset_html_document_shell();
+        let body = host.document_body_handle().unwrap();
+
+        let target = host.create_element("div");
+        assert!(host.set_attribute(target, "id", "Hero"));
+        assert!(host.set_attribute(target, "class", "card primary"));
+        assert!(host.set_attribute(target, "data-role", "banner"));
+        assert!(host.set_attribute(target, "href", "/top"));
+        assert!(host.set_attribute(target, "style", "color: red"));
+        assert!(host.append_child(body, target));
+
+        let shared_lock = SharedRwLock::new();
+        let atom_cache = QueryAtomCache::default();
+        let query_element = QueryElement::new(&host, target, &shared_lock, None, &atom_cache);
+
+        let mut query_filter = BloomFilter::new();
+        assert!(query_element.add_element_unique_hashes(&mut query_filter));
+
+        for hash in [
+            LocalName::from("div").precomputed_hash(),
+            Namespace::from("http://www.w3.org/1999/xhtml").precomputed_hash(),
+            Atom::from("Hero").precomputed_hash(),
+            AtomIdent::from("card").precomputed_hash(),
+            AtomIdent::from("primary").precomputed_hash(),
+            LocalName::from("data-role").precomputed_hash(),
+            LocalName::from("href").precomputed_hash(),
+        ] {
+            assert!(query_filter.might_contain_hash(hash & BLOOM_HASH_MASK));
+        }
+
+        // Verify StyloElement delegates identically.
+        let adapter = StyloDomStyleAdapter::new();
+        adapter.with_bound_host(&host, |adapter| {
+            let style_element = adapter.element(&host, target).unwrap();
+            let mut style_filter = BloomFilter::new();
+            assert!(style_element.add_element_unique_hashes(&mut style_filter));
+            for hash in [
+                LocalName::from("div").precomputed_hash(),
+                Namespace::from("http://www.w3.org/1999/xhtml").precomputed_hash(),
+                Atom::from("Hero").precomputed_hash(),
+                AtomIdent::from("card").precomputed_hash(),
+                AtomIdent::from("primary").precomputed_hash(),
+                LocalName::from("data-role").precomputed_hash(),
+                LocalName::from("href").precomputed_hash(),
+            ] {
+                assert!(style_filter.might_contain_hash(hash & BLOOM_HASH_MASK));
+            }
+        });
+
+        // Excluded attribute names (id/class/style) should not be hashed as attribute names.
+        let excluded_only = host.create_element("article");
+        assert!(host.set_attribute(excluded_only, "id", "only-id-val"));
+        assert!(host.set_attribute(excluded_only, "class", "only-class-val"));
+        assert!(host.set_attribute(excluded_only, "style", "display: block"));
+        assert!(host.append_child(body, excluded_only));
+
+        let excluded_element =
+            QueryElement::new(&host, excluded_only, &shared_lock, None, &atom_cache);
+        let mut excluded_filter = BloomFilter::new();
+        assert!(excluded_element.add_element_unique_hashes(&mut excluded_filter));
+        for excluded_attr in ["id", "class", "style"] {
+            assert!(
+                !excluded_filter.might_contain_hash(
+                    LocalName::from(excluded_attr).precomputed_hash() & BLOOM_HASH_MASK
+                ),
+                "excluded attribute {excluded_attr:?} should not be inserted into bloom filter"
+            );
+        }
+    }
+
+    #[test]
+    fn has_relative_selector_bloom_filter_preserves_html_quirks_and_xml_semantics() {
+        use style::context::QuirksMode;
+
+        use crate::{
+            QueryEngine,
+            dom::native::{DomHost, NativeDom},
+        };
+
+        let engine = QueryEngine;
+
+        // 1. HTML NoQuirks: multi-clause :has() builds RelativeSelectorFilterMap bloom filter
+        // on second lookup for the same anchor and probes it for subsequent lookups.
+        let html_url = url::Url::parse("https://example.test/html").unwrap();
+        let mut html_host = DomHost::from_dom(NativeDom::new_html(html_url));
+        html_host.reset_html_document_shell();
+        let body = html_host.document_body_handle().unwrap();
+
+        let anchor = html_host.create_element("section");
+        let wrapper = html_host.create_element("div");
+        let leaf = html_host.create_element("span");
+        assert!(html_host.set_attribute(leaf, "id", "Badge"));
+        assert!(html_host.set_attribute(leaf, "class", "Tag primary"));
+        assert!(html_host.set_attribute(leaf, "data-kind", "ok"));
+        assert!(html_host.append_child(wrapper, leaf));
+        assert!(html_host.append_child(anchor, wrapper));
+        assert!(html_host.append_child(body, anchor));
+
+        let empty_anchor = html_host.create_element("section");
+        let filler = html_host.create_element("p");
+        assert!(html_host.append_child(empty_anchor, filler));
+        assert!(html_host.append_child(body, empty_anchor));
+
+        assert_eq!(
+            engine
+                .query_selector_all_host(
+                    &html_host,
+                    "section:has(.miss-a), section:has(.miss-b), section:has(span#Badge.Tag)",
+                )
+                .unwrap(),
+            vec![anchor]
+        );
+        assert_eq!(
+            engine
+                .query_selector_all_host(
+                    &html_host,
+                    "section:has(.miss-a), section:has(.miss-b), section:has(SPAN)",
+                )
+                .unwrap(),
+            vec![anchor]
+        );
+        assert_eq!(
+            engine
+                .query_selector_all_host(
+                    &html_host,
+                    "section:has(.miss-a), section:has(.miss-b), section:has([DATA-KIND=\"ok\"])",
+                )
+                .unwrap(),
+            vec![anchor]
+        );
+        assert_eq!(
+            engine
+                .query_selector_all_host(
+                    &html_host,
+                    "section:has(.miss-a), section:has(.miss-b), section:has(> div)",
+                )
+                .unwrap(),
+            vec![anchor]
+        );
+        assert_eq!(
+            engine
+                .query_selector_all_host(
+                    &html_host,
+                    "section:has(.miss-a), section:has(.miss-b), section:has(.tag), section:has(#badge)",
+                )
+                .unwrap(),
+            Vec::new()
+        );
+
+        // 2. HTML Quirks mode: id and class matching is ASCII case-insensitive and must not be
+        // falsely rejected by the :has() bloom filter.
+        let quirks_url = url::Url::parse("https://example.test/quirks").unwrap();
+        let mut quirks_dom = NativeDom::new_html(quirks_url);
+        quirks_dom
+            .node_mut(quirks_dom.document_node_id())
+            .and_then(|node| node.data_mut().as_document_mut())
+            .expect("HTML DOM should have a Document")
+            .set_quirks_mode(QuirksMode::Quirks);
+        let mut quirks_host = DomHost::from_dom(quirks_dom);
+        quirks_host.reset_html_document_shell();
+        let quirks_body = quirks_host.document_body_handle().unwrap();
+        let quirks_anchor = quirks_host.create_element("section");
+        let quirks_leaf = quirks_host.create_element("span");
+        assert!(quirks_host.set_attribute(quirks_leaf, "id", "Badge"));
+        assert!(quirks_host.set_attribute(quirks_leaf, "class", "Tag"));
+        assert!(quirks_host.append_child(quirks_anchor, quirks_leaf));
+        assert!(quirks_host.append_child(quirks_body, quirks_anchor));
+
+        assert_eq!(
+            engine
+                .query_selector_all_host(
+                    &quirks_host,
+                    "section:has(.miss-a), section:has(.miss-b), section:has(.tag)",
+                )
+                .unwrap(),
+            vec![quirks_anchor]
+        );
+        assert_eq!(
+            engine
+                .query_selector_all_host(
+                    &quirks_host,
+                    "section:has(.miss-a), section:has(.miss-b), section:has(#badge)",
+                )
+                .unwrap(),
+            vec![quirks_anchor]
+        );
+
+        // 3. XML document: mixed-case local names and attributes are case-sensitive.
+        let xml_url = url::Url::parse("https://example.test/xml").unwrap();
+        let mut xml_host = DomHost::from_dom(NativeDom::new_xml(xml_url));
+        let xml_doc = xml_host.document_handle();
+        let xml_root = xml_host.create_element_ns(None, "root").unwrap();
+        let xml_anchor = xml_host.create_element_ns(None, "section").unwrap();
+        let xml_leaf = xml_host.create_element_ns(None, "MyCard").unwrap();
+        assert!(xml_host.set_attribute_ns(xml_leaf, None, None, "id", "Box"));
+        assert!(xml_host.set_attribute_ns(xml_leaf, None, None, "class", "Item"));
+        assert!(xml_host.set_attribute_ns(xml_leaf, None, None, "data-Flag", "1"));
+        assert!(xml_host.append_child(xml_anchor, xml_leaf));
+        assert!(xml_host.append_child(xml_root, xml_anchor));
+        assert!(xml_host.append_child(xml_doc, xml_root));
+
+        assert_eq!(
+            engine
+                .query_selector_all_host(
+                    &xml_host,
+                    "section:has(.miss-a), section:has(.miss-b), section:has(MyCard)",
+                )
+                .unwrap(),
+            vec![xml_anchor]
+        );
+        assert_eq!(
+            engine
+                .query_selector_all_host(
+                    &xml_host,
+                    "section:has(.miss-a), section:has(.miss-b), section:has(mycard)",
+                )
+                .unwrap(),
+            Vec::new()
+        );
+        assert_eq!(
+            engine
+                .query_selector_all_host(
+                    &xml_host,
+                    "section:has(.miss-a), section:has(.miss-b), section:has(#Box.Item[data-Flag=\"1\"])",
+                )
+                .unwrap(),
+            vec![xml_anchor]
+        );
+        assert_eq!(
+            engine
+                .query_selector_all_host(
+                    &xml_host,
+                    "section:has(.miss-a), section:has(.miss-b), section:has(#box)",
+                )
+                .unwrap(),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn style_bloom_descendant_matching_works_with_query_element() {
+        use selectors::matching::{
+            MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags,
+            SelectorCaches, matches_selector_list,
+        };
+        use style::{bloom::StyleBloom, context::QuirksMode, shared_lock::SharedRwLock};
+
+        use crate::{
+            dom::native::{DomHost, NativeDom},
+            stylo::{
+                ParsedDomApiSelectorList, atoms::QueryAtomCache, parse_dom_api_selector_list,
+                query::QueryElement,
+            },
+        };
+
+        let url = url::Url::parse("https://example.test/").unwrap();
+        let mut host = DomHost::from_dom(NativeDom::new_html(url));
+        host.reset_html_document_shell();
+        let html = host.document_element_handle().unwrap();
+        let body = host.document_body_handle().unwrap();
+        let ancestor = host.create_element("div");
+        assert!(host.set_attribute(ancestor, "id", "ancestor"));
+        let mid = host.create_element("section");
+        assert!(host.set_attribute(mid, "class", "mid"));
+        let leaf = host.create_element("span");
+        assert!(host.set_attribute(leaf, "class", "leaf"));
+        assert!(host.append_child(mid, leaf));
+        assert!(host.append_child(ancestor, mid));
+        assert!(host.append_child(body, ancestor));
+
+        let shared_lock = SharedRwLock::new();
+        let atom_cache = QueryAtomCache::default();
+        let mut bloom = StyleBloom::new();
+        for handle in [html, body, ancestor, mid] {
+            bloom.push(QueryElement::new(
+                &host,
+                handle,
+                &shared_lock,
+                None,
+                &atom_cache,
+            ));
+        }
+
+        let leaf_element = QueryElement::new(&host, leaf, &shared_lock, None, &atom_cache);
+        let parse = |selector: &str| match parse_dom_api_selector_list(&host, selector).unwrap() {
+            ParsedDomApiSelectorList::Parsed(list) => list,
+            ParsedDomApiSelectorList::EmptyKnownPseudoElement => unreachable!(),
+        };
+
+        let mut caches = SelectorCaches::default();
+        let mut context = MatchingContext::new(
+            MatchingMode::Normal,
+            Some(bloom.filter()),
+            &mut caches,
+            QuirksMode::NoQuirks,
+            NeedsSelectorFlags::No,
+            MatchingForInvalidation::No,
+        );
+
+        assert!(matches_selector_list(
+            &parse("#ancestor .mid span.leaf"),
+            &leaf_element,
+            &mut context,
+        ));
+        assert!(matches_selector_list(
+            &parse("DIV SECTION SPAN.leaf"),
+            &leaf_element,
+            &mut context,
+        ));
+        assert!(!matches_selector_list(
+            &parse("#missing .mid span.leaf"),
+            &leaf_element,
+            &mut context,
+        ));
     }
 }
