@@ -186,6 +186,7 @@ where
 
         world.compact_reachable();
         self.finalize_viewport_scroll_policy(&mut world);
+        #[cfg(debug_assertions)]
         world.validate_invariants()?;
         world.css_image_references = self.css_image_references;
         Ok(world)

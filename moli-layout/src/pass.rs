@@ -231,15 +231,16 @@ where
     let phase_started = Instant::now();
     prepare_inline_contexts(&mut world, services);
     let inline_preparation_elapsed = phase_started.elapsed();
+    #[cfg(debug_assertions)]
     world.validate_invariants()?;
     let phase_started = Instant::now();
-    let numeric_metrics = compute_world_layout_with_scrollbars(&mut world, request.viewport);
+    let (numeric_metrics, overflow_projection) =
+        compute_world_layout_with_scrollbars(&mut world, request.viewport);
     let numeric_layout_elapsed = phase_started.elapsed();
     let phase_started = Instant::now();
     let mut embedded_frames = HashMap::new();
     if request.requests_embedded_frames() {
-        for index in 0..world.boxes.len() {
-            let layout_box = &world.boxes[index];
+        for (index, layout_box) in world.boxes.iter().enumerate() {
             if !layout_box.element_semantics().is_some_and(|semantics| {
                 semantics.replaced == Some(crate::LayoutReplacedKind::Frame)
             }) {
@@ -277,6 +278,7 @@ where
     let embedded_frame_elapsed = phase_started.elapsed();
     finish_layout_pass(
         &world,
+        &overflow_projection,
         source.root(),
         request.viewport,
         request.reason,
@@ -333,7 +335,7 @@ struct NumericLayoutMetrics {
 fn compute_world_layout_with_scrollbars<N>(
     world: &mut crate::LayoutWorld<N>,
     viewport: LayoutViewport,
-) -> NumericLayoutMetrics
+) -> (NumericLayoutMetrics, OverflowProjection)
 where
     N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
 {
@@ -442,7 +444,9 @@ where
             break;
         }
     }
-    metrics
+    let overflow_projection =
+        overflow_projection.expect("overflow projection is initialized on the first layout pass");
+    (metrics, overflow_projection)
 }
 
 fn css_viewport_dimension(value: f32) -> u32 {

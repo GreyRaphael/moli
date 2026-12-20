@@ -25,36 +25,39 @@ impl<N> FrozenLayoutTree<N>
 where
     N: Copy + Debug + Eq + Hash,
 {
-    /// Derives the source view from canonical box provenance.
-    ///
-    /// No source hash table survives the pass. The returned IDs are copied
-    /// into one short-lived query value.
+    /// Resolves the source view via the tree's compact source index in O(1).
     pub fn source_output(&self, source: N) -> Option<LayoutNodeOutput> {
-        let mut found = false;
-        let mut output = LayoutNodeOutput::default();
-        for layout_box in &self.boxes {
-            if layout_box.principal_source == Some(source) {
-                output.principal_box = Some(layout_box.id);
-                found = true;
-            }
-            if layout_box.geometry_source == Some(source) {
-                output
-                    .fragments
-                    .extend(layout_box.fragments.iter().copied().filter(|id| {
-                        self.fragment(*id).is_some_and(|fragment| {
-                            !matches!(fragment.kind, LayoutFragmentKind::Line { .. })
-                        })
-                    }));
-                found = true;
-            }
+        let entry = self.source_index.get(&source)?;
+        let mut output = LayoutNodeOutput {
+            principal_box: entry.principal_box,
+            ..LayoutNodeOutput::default()
+        };
+        let extra_geometry_boxes = entry
+            .overflow
+            .as_deref()
+            .map_or(&[][..], |overflow| overflow.extra_geometry_boxes.as_slice());
+        for box_id in entry
+            .first_geometry_box
+            .into_iter()
+            .chain(extra_geometry_boxes.iter().copied())
+        {
+            let Some(layout_box) = self.boxes.get(box_id.index()) else {
+                continue;
+            };
+            output
+                .fragments
+                .extend(layout_box.fragments.iter().copied().filter(|id| {
+                    self.fragment(*id).is_some_and(|fragment| {
+                        !matches!(fragment.kind, LayoutFragmentKind::Line { .. })
+                    })
+                }));
         }
-        for (proxy_source, box_id) in &self.scroll_proxy_links {
-            if *proxy_source == source {
-                output.scroll_proxy_boxes.push(*box_id);
-                found = true;
-            }
+        if let Some(overflow) = entry.overflow.as_deref() {
+            output
+                .scroll_proxy_boxes
+                .extend_from_slice(&overflow.scroll_proxy_boxes);
         }
-        found.then_some(output)
+        Some(output)
     }
 
     pub fn element_metrics_for_source(&self, source: N) -> Option<LayoutElementMetrics<N>> {
@@ -65,11 +68,8 @@ where
     /// without transforms, integer rounding, or absolute CSS zoom. A source
     /// without an applicable principal box keeps its computed value.
     pub fn used_size_for_source(&self, source: N) -> Option<LayoutUsedSize> {
-        let layout_box = self
-            .boxes
-            .iter()
-            .find(|layout_box| layout_box.principal_source == Some(source))?;
-        layout_box.used_size()
+        let box_id = self.source_index.get(&source)?.principal_box?;
+        self.boxes.get(box_id.index())?.used_size()
     }
 
     /// Derives all applicable sizing boxes in one pass. A batch consumer may
@@ -738,7 +738,7 @@ fn axis_aligned_union(left: LayoutQuad, right: LayoutQuad) -> LayoutQuad {
 mod tests {
     use super::*;
     use crate::layout_tree::{
-        FrozenCoordinateSpace, FrozenLayoutBox, LayoutBoxGeometry, LayoutFragment,
+        CssSizing, FrozenCoordinateSpace, FrozenLayoutBox, LayoutBoxGeometry, LayoutFragment,
         LayoutFragmentId, LayoutScrollExtent, LayoutViewport,
     };
 
@@ -859,5 +859,156 @@ mod tests {
             LayoutPoint::new(3.0, 4.0)
         );
         assert_eq!(geometry.size, LayoutSize::new(0.0, 5.0));
+    }
+
+    #[test]
+    fn source_index_resolves_principal_split_continuations_and_scroll_proxies() {
+        let box0 = LayoutOutputBoxId::from_index(0);
+        let box1 = LayoutOutputBoxId::from_index(1);
+        let box2 = LayoutOutputBoxId::from_index(2);
+        let space = |owner| identity_space(Some(owner));
+        let scroll_extent = LayoutScrollExtent {
+            scrollport: LayoutRect::ZERO,
+            scrollable_overflow: LayoutRect::ZERO,
+            scroll_size: LayoutSize::ZERO,
+            applied_offset: LayoutPoint::ZERO,
+            minimum_offset: LayoutPoint::ZERO,
+            maximum_offset: LayoutPoint::ZERO,
+            is_scroll_container: false,
+            allows_user_scroll_x: false,
+            allows_user_scroll_y: false,
+            clips_overflow: false,
+            horizontal_scrollbar: None,
+            vertical_scrollbar: None,
+            scrollbar_corner: None,
+            scrollbar_colors: None,
+        };
+        let make_box = |id, principal, geometry_source, fragments, width| FrozenLayoutBox {
+            geometry: LayoutBoxGeometry {
+                id,
+                effective_zoom: 1.0,
+                structural_parent: None,
+                parent: None,
+                layout_parent: None,
+                position: LayoutPosition::Static,
+                coordinate_space: LayoutCoordinateSpaceId::from_index(id.index() + 1),
+                clip_chain: None,
+                content_box: LayoutRect::new(0.0, 0.0, width, 10.0),
+                padding_box: LayoutRect::new(0.0, 0.0, width, 10.0),
+                border_box: LayoutRect::new(0.0, 0.0, width, 10.0),
+                margin_box: LayoutRect::new(0.0, 0.0, width, 10.0),
+                fragments,
+                layout_origin_in_document: LayoutPoint::ZERO,
+                is_body_element: false,
+                is_table_offset_parent: false,
+                establishes_positioned_containing_block: false,
+                establishes_fixed_containing_block: false,
+                visible: true,
+                pointer_events: true,
+            },
+            scroll_extent: scroll_extent.clone(),
+            coordinate_space: space(id),
+            geometry_source,
+            principal_source: principal,
+            hit_source: geometry_source,
+            css_sizing: Some(CssSizing {
+                box_kind: CssSizingBox::Border,
+                horizontal: true,
+            }),
+            resolved_grid_tracks: None,
+            control_paint_order: None,
+        };
+        let frag0 = LayoutFragmentId::from_index(0);
+        let frag1 = LayoutFragmentId::from_index(1);
+        let frag_line = LayoutFragmentId::from_index(2);
+        let frag2 = LayoutFragmentId::from_index(3);
+        let tree = FrozenLayoutTree::new(
+            10_u32,
+            LayoutViewport::new(200, 100, 1.0),
+            LayoutPoint::ZERO,
+            LayoutSize::new(200.0, 100.0),
+            box0,
+            vec![
+                make_box(box0, Some(10), Some(10), vec![frag0], 200.0),
+                make_box(box1, Some(20), Some(20), vec![frag1, frag_line], 40.0),
+                // Split inline continuation shares geometry_source=20 without principal_source.
+                make_box(box2, None, Some(20), vec![frag2], 30.0),
+            ],
+            vec![
+                LayoutFragment {
+                    id: frag0,
+                    kind: LayoutFragmentKind::Box { box_id: box0 },
+                    rect: LayoutRect::new(0.0, 0.0, 200.0, 10.0),
+                    box_model: None,
+                    coordinate_space: LayoutCoordinateSpaceId::from_index(1),
+                    clip_chain: None,
+                    paint_order: None,
+                },
+                LayoutFragment {
+                    id: frag1,
+                    kind: LayoutFragmentKind::InlineBox {
+                        box_id: box1,
+                        line_index: 0,
+                        has_start_edge: true,
+                        has_end_edge: false,
+                    },
+                    rect: LayoutRect::new(0.0, 0.0, 40.0, 10.0),
+                    box_model: None,
+                    coordinate_space: LayoutCoordinateSpaceId::from_index(2),
+                    clip_chain: None,
+                    paint_order: None,
+                },
+                LayoutFragment {
+                    id: frag_line,
+                    kind: LayoutFragmentKind::Line {
+                        owner: box1,
+                        line_index: 0,
+                    },
+                    rect: LayoutRect::new(0.0, 0.0, 40.0, 10.0),
+                    box_model: None,
+                    coordinate_space: LayoutCoordinateSpaceId::from_index(2),
+                    clip_chain: None,
+                    paint_order: None,
+                },
+                LayoutFragment {
+                    id: frag2,
+                    kind: LayoutFragmentKind::InlineBox {
+                        box_id: box2,
+                        line_index: 1,
+                        has_start_edge: false,
+                        has_end_edge: true,
+                    },
+                    rect: LayoutRect::new(0.0, 10.0, 30.0, 10.0),
+                    box_model: None,
+                    coordinate_space: LayoutCoordinateSpaceId::from_index(3),
+                    clip_chain: None,
+                    paint_order: None,
+                },
+            ],
+            vec![(30, box1), (30, box2)],
+            identity_space(None),
+            Vec::new(),
+            Vec::new(),
+            true,
+        );
+
+        let split = tree.source_output(20).expect("split source must resolve");
+        assert_eq!(split.principal_box, Some(box1));
+        assert_eq!(split.fragments, vec![frag1, frag2]);
+        assert!(split.scroll_proxy_boxes.is_empty());
+
+        let proxy = tree
+            .source_output(30)
+            .expect("display: contents proxy source must resolve");
+        assert_eq!(proxy.principal_box, None);
+        assert!(proxy.fragments.is_empty());
+        assert_eq!(proxy.scroll_proxy_boxes, vec![box1, box2]);
+
+        assert!(tree.source_output(999).is_none());
+        assert_eq!(
+            tree.used_size_for_source(20).map(|size| size.width),
+            Some(40.0)
+        );
+        assert!(tree.used_size_for_source(30).is_none());
     }
 }

@@ -34,6 +34,7 @@ pub(crate) struct LayoutPassPhaseMetrics {
 
 pub(crate) fn finish_layout_pass<N>(
     world: &LayoutWorld<N>,
+    overflow: &OverflowProjection,
     source_root: N,
     viewport: LayoutViewport,
     reason: LayoutFlushReason,
@@ -47,10 +48,9 @@ where
     N: Copy + Debug + Eq + Hash,
 {
     let projection_started = Instant::now();
-    let overflow = OverflowProjection::new(world, viewport);
     let mut projection = OutputProjection::new(world, viewport);
-    projection.build_local_box_geometry(&overflow);
-    projection.build_scroll_extents(&overflow);
+    projection.build_local_box_geometry(overflow);
+    projection.build_scroll_extents(overflow);
     projection.build_coordinate_spaces()?;
     projection.build_fragments();
     projection.assign_clip_and_paint_order();

@@ -346,13 +346,38 @@ where
         let source_len = source_utf16_range
             .end
             .saturating_sub(source_utf16_range.start);
-        let on_left_half = local_point.x <= fragment.rect.x + fragment.rect.width * 0.5;
-        let at_source_start = if *rtl { !on_left_half } else { on_left_half };
-        let fragment_offset = if at_source_start { 0 } else { source_len };
-        let caret_x = if at_source_start == *rtl {
-            fragment.rect.right()
+        let (fragment_offset, caret_x) = if source_len <= 1 {
+            let on_left_half = local_point.x <= fragment.rect.x + fragment.rect.width * 0.5;
+            let at_source_start = if *rtl { !on_left_half } else { on_left_half };
+            let offset = if at_source_start { 0 } else { source_len };
+            let x = if at_source_start == *rtl {
+                fragment.rect.right()
+            } else {
+                fragment.rect.x
+            };
+            (offset, x)
         } else {
-            fragment.rect.x
+            let visual_ratio = if fragment.rect.width > 0.0 {
+                ((local_point.x - fragment.rect.x) / fragment.rect.width).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let logical_ratio = if *rtl {
+                1.0 - visual_ratio
+            } else {
+                visual_ratio
+            };
+            let offset = (logical_ratio * source_len as f32)
+                .round()
+                .clamp(0.0, source_len as f32) as usize;
+            let snapped_logical = offset as f32 / source_len as f32;
+            let snapped_visual = if *rtl {
+                1.0 - snapped_logical
+            } else {
+                snapped_logical
+            };
+            let x = fragment.rect.x + fragment.rect.width * snapped_visual;
+            (offset, x)
         };
         Some(LayoutCaretPosition {
             source: entry.source,

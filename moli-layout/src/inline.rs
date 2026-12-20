@@ -80,6 +80,10 @@ pub(crate) struct InlineSourceMapEntry {
     pub(crate) box_id: LayoutBoxId,
     pub(crate) source_byte_range: Range<usize>,
     pub(crate) source_utf16_range: Range<usize>,
+    /// UTF-8 byte length per codepoint when output bytes map 1:1 verbatim to
+    /// source bytes (`1`, `2`, `3`, or `4`), or `0` for atomic/non-verbatim
+    /// mappings (CRLF merges, collapsed multi-space, case-expansion, etc.).
+    pub(crate) verbatim_stride: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -87,16 +91,15 @@ pub(crate) struct InlineTextUnit {
     pub(crate) output_range: Range<usize>,
     pub(crate) style_box: LayoutBoxId,
     pub(crate) ancestors: Vec<LayoutBoxId>,
-    pub(crate) sources: Vec<SourceOrigin>,
     pub(crate) control: bool,
     pub(crate) break_spaces_opportunity: bool,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct SourceOrigin {
-    pub(crate) box_id: LayoutBoxId,
-    pub(crate) byte_range: Range<usize>,
-    pub(crate) utf16_range: Range<usize>,
+struct SourceOrigin {
+    box_id: LayoutBoxId,
+    byte_range: Range<usize>,
+    utf16_range: Range<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,7 +433,7 @@ pub(crate) fn build_inline_fragments(
     debug_assert!(output_ranges_are_monotonic(&context.source_map));
     let mut fragments = InlineFragments::default();
     let mut box_fragments = HashMap::<(usize, usize), FragmentAccumulator>::new();
-    let mut source_fragments = HashMap::<SourceFragmentKey, FragmentAccumulator>::new();
+    let mut text_fragments = Vec::<InlineSourceFragment>::new();
     let style_paint_outsets = layout
         .styles()
         .iter()
@@ -438,6 +441,7 @@ pub(crate) fn build_inline_fragments(
         .collect::<Vec<_>>();
 
     for (line_index, line) in layout.lines().enumerate() {
+        let line_text_start = text_fragments.len();
         let metrics = line.metrics();
         let placement = line_placements
             .get(line_index)
@@ -530,22 +534,34 @@ pub(crate) fn build_inline_fragments(
                             .include_inline_axis(rect.x, rect.width);
                     }
                 }
+                let rtl = cluster.is_rtl();
                 for source in overlapping_output_ranges(&context.source_map, &range) {
-                    source_fragments
-                        .entry(SourceFragmentKey {
-                            box_index: source.box_id.index(),
-                            source_byte_start: source.source_byte_range.start,
-                            source_byte_end: source.source_byte_range.end,
-                            source_utf16_start: source.source_utf16_range.start,
-                            source_utf16_end: source.source_utf16_range.end,
+                    let (byte_range, utf16_range) = map_cluster_to_source(source, &range);
+                    let merged = text_fragments.len() > line_text_start
+                        && text_fragments.last_mut().is_some_and(|previous| {
+                            try_merge_text_fragment(
+                                previous,
+                                source.box_id,
+                                &byte_range,
+                                &utf16_range,
+                                rtl,
+                                rect,
+                            )
+                        });
+                    if !merged {
+                        text_fragments.push(InlineSourceFragment {
                             line_index,
-                            rtl: cluster.is_rtl(),
-                        })
-                        .or_default()
-                        .include(rect);
+                            box_id: source.box_id,
+                            source_byte_range: byte_range,
+                            source_utf16_range: utf16_range,
+                            rtl,
+                            rect,
+                        });
+                    }
                 }
             }
         }
+        coalesce_line_text_fragments(&mut text_fragments, line_text_start);
 
         for (item_index, item) in line.items().enumerate() {
             let PositionedLayoutItem::InlineBox(positioned) = item else {
@@ -607,23 +623,155 @@ pub(crate) fn build_inline_fragments(
             })
         })
         .collect();
-    let mut source_fragments = source_fragments.into_iter().collect::<Vec<_>>();
-    source_fragments.sort_unstable_by_key(|(key, _)| *key);
-    fragments.text = source_fragments
-        .into_iter()
-        .filter_map(|(key, accumulator)| {
-            let line_rect = fragments.lines.get(key.line_index)?.rect;
-            Some(InlineSourceFragment {
-                line_index: key.line_index,
-                box_id: LayoutBoxId::from_index(key.box_index),
-                source_byte_range: key.source_byte_start..key.source_byte_end,
-                source_utf16_range: key.source_utf16_start..key.source_utf16_end,
-                rtl: key.rtl,
-                rect: accumulator.rect(line_rect)?,
+    text_fragments.sort_unstable_by(|left, right| {
+        left.box_id
+            .index()
+            .cmp(&right.box_id.index())
+            .then_with(|| {
+                left.source_byte_range
+                    .start
+                    .cmp(&right.source_byte_range.start)
             })
-        })
-        .collect();
+            .then_with(|| left.source_byte_range.end.cmp(&right.source_byte_range.end))
+            .then_with(|| {
+                left.source_utf16_range
+                    .start
+                    .cmp(&right.source_utf16_range.start)
+            })
+            .then_with(|| {
+                left.source_utf16_range
+                    .end
+                    .cmp(&right.source_utf16_range.end)
+            })
+            .then_with(|| left.line_index.cmp(&right.line_index))
+            .then_with(|| left.rtl.cmp(&right.rtl))
+    });
+    fragments.text = text_fragments;
     fragments
+}
+
+fn utf8_bytes_to_utf16_units(byte_delta: usize, stride: u8) -> usize {
+    match stride {
+        1 => byte_delta,
+        2 => byte_delta / 2,
+        3 => byte_delta / 3,
+        4 => (byte_delta / 4) * 2,
+        _ => unreachable!("invalid verbatim UTF-8 stride"),
+    }
+}
+
+fn map_cluster_to_source(
+    entry: &InlineSourceMapEntry,
+    cluster_range: &Range<usize>,
+) -> (Range<usize>, Range<usize>) {
+    if entry.verbatim_stride == 0 {
+        return (
+            entry.source_byte_range.clone(),
+            entry.source_utf16_range.clone(),
+        );
+    }
+    let start = cluster_range.start.max(entry.output_range.start);
+    let end = cluster_range.end.min(entry.output_range.end);
+    let delta_start = start - entry.output_range.start;
+    let delta_end = end - entry.output_range.start;
+    let byte_range =
+        (entry.source_byte_range.start + delta_start)..(entry.source_byte_range.start + delta_end);
+    let utf16_delta_start = utf8_bytes_to_utf16_units(delta_start, entry.verbatim_stride);
+    let utf16_delta_end = utf8_bytes_to_utf16_units(delta_end, entry.verbatim_stride);
+    let utf16_range = (entry.source_utf16_range.start + utf16_delta_start)
+        ..(entry.source_utf16_range.start + utf16_delta_end);
+    (byte_range, utf16_range)
+}
+
+fn try_merge_text_fragment(
+    previous: &mut InlineSourceFragment,
+    box_id: LayoutBoxId,
+    byte_range: &Range<usize>,
+    utf16_range: &Range<usize>,
+    rtl: bool,
+    rect: PaintRect,
+) -> bool {
+    if previous.box_id != box_id || previous.rtl != rtl {
+        return false;
+    }
+    let y_tol = previous.rect.height.abs().max(rect.height.abs()).max(1.0) * f32::EPSILON * 16.0;
+    if (previous.rect.y - rect.y).abs() > y_tol
+        || (previous.rect.height - rect.height).abs() > y_tol
+    {
+        return false;
+    }
+    let x_tol = previous.rect.right().abs().max(rect.x.abs()).max(1.0) * 1e-4;
+    if rect.x > previous.rect.right() + x_tol || previous.rect.x > rect.right() + x_tol {
+        return false;
+    }
+    if previous.source_byte_range == *byte_range && previous.source_utf16_range == *utf16_range {
+        previous.rect = previous.rect.union(rect);
+        return true;
+    }
+    if previous.source_byte_range.end == byte_range.start
+        && previous.source_utf16_range.end == utf16_range.start
+    {
+        previous.source_byte_range.end = byte_range.end;
+        previous.source_utf16_range.end = utf16_range.end;
+        previous.rect = previous.rect.union(rect);
+        return true;
+    }
+    if byte_range.end == previous.source_byte_range.start
+        && utf16_range.end == previous.source_utf16_range.start
+    {
+        previous.source_byte_range.start = byte_range.start;
+        previous.source_utf16_range.start = utf16_range.start;
+        previous.rect = previous.rect.union(rect);
+        return true;
+    }
+    false
+}
+
+fn coalesce_line_text_fragments(fragments: &mut Vec<InlineSourceFragment>, line_text_start: usize) {
+    if fragments.len().saturating_sub(line_text_start) <= 1 {
+        return;
+    }
+    fragments[line_text_start..].sort_unstable_by(|left, right| {
+        left.box_id
+            .index()
+            .cmp(&right.box_id.index())
+            .then_with(|| left.rtl.cmp(&right.rtl))
+            .then_with(|| {
+                left.source_byte_range
+                    .start
+                    .cmp(&right.source_byte_range.start)
+            })
+            .then_with(|| left.source_byte_range.end.cmp(&right.source_byte_range.end))
+            .then_with(|| {
+                left.source_utf16_range
+                    .start
+                    .cmp(&right.source_utf16_range.start)
+            })
+            .then_with(|| {
+                left.source_utf16_range
+                    .end
+                    .cmp(&right.source_utf16_range.end)
+            })
+    });
+    let mut write = line_text_start;
+    for read in (line_text_start + 1)..fragments.len() {
+        let next = fragments[read].clone();
+        if try_merge_text_fragment(
+            &mut fragments[write],
+            next.box_id,
+            &next.source_byte_range,
+            &next.source_utf16_range,
+            next.rtl,
+            next.rect,
+        ) {
+            continue;
+        }
+        write += 1;
+        if write != read {
+            fragments.swap(write, read);
+        }
+    }
+    fragments.truncate(write + 1);
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1250,6 +1398,9 @@ fn build_line_inline_box_states(
     line_range: Range<usize>,
     geometries: &[InlineItemVerticalGeometry],
 ) -> Vec<LineInlineBoxState> {
+    if context.structural_boxes.is_empty() {
+        return Vec::new();
+    }
     let mut present = std::collections::BTreeSet::new();
     for unit in overlapping_output_ranges(&context.text_units, &line_range) {
         for ancestor in &unit.ancestors {
@@ -1439,17 +1590,6 @@ fn non_edge_vertical_offset(
     alignment_shift + baseline_shift
 }
 
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
-struct SourceFragmentKey {
-    box_index: usize,
-    source_byte_start: usize,
-    source_byte_end: usize,
-    source_utf16_start: usize,
-    source_utf16_end: usize,
-    line_index: usize,
-    rtl: bool,
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 struct FragmentAccumulator {
     min_x: Option<f32>,
@@ -1461,14 +1601,6 @@ struct FragmentAccumulator {
 }
 
 impl FragmentAccumulator {
-    fn include(&mut self, rect: PaintRect) {
-        self.include_inline_axis(rect.x, rect.width);
-        self.min_y = Some(self.min_y.map_or(rect.y, |value| value.min(rect.y)));
-        self.max_y = Some(self.max_y.map_or(rect.y + rect.height, |value| {
-            value.max(rect.y + rect.height)
-        }));
-    }
-
     fn include_inline_axis(&mut self, x: f32, width: f32) {
         self.min_x = Some(self.min_x.map_or(x, |value| value.min(x)));
         self.max_x = Some(self.max_x.map_or(x + width, |value| value.max(x + width)));
@@ -1541,6 +1673,75 @@ where
     })
 }
 
+struct CachedInlineStyle {
+    /// Unresolved Parley style, kept only when per-character `unicode-range`
+    /// resolution is required.
+    unresolved_base: Option<TextStyle<'static, 'static, TextBrush>>,
+    /// Font-family-resolved Parley style for `character = None`.
+    resolved_default: TextStyle<'static, 'static, TextBrush>,
+    default_metrics: Option<InlineFontMetrics>,
+    default_strut: Option<InlineStrutMetrics>,
+}
+
+fn resolve_inline_style_entry<N>(
+    world: &LayoutWorld<N>,
+    parley: &mut crate::text::ParleyDocumentServices,
+    style_cache: &mut HashMap<usize, CachedInlineStyle>,
+    box_id: LayoutBoxId,
+    quantize: bool,
+) -> CachedInlineStyle
+where
+    N: Copy + Debug + Eq + Hash,
+{
+    let layout_style = &world.boxes[box_id.index()].style;
+    if let Some(computed) = layout_style.stylo_computed_values() {
+        let key = (&**computed) as *const _ as usize;
+        if let Some(cached) = style_cache.get(&key) {
+            return CachedInlineStyle {
+                unresolved_base: cached.unresolved_base.clone(),
+                resolved_default: cached.resolved_default.clone(),
+                default_metrics: cached.default_metrics,
+                default_strut: cached.default_strut,
+            };
+        }
+        let entry = build_cached_inline_style(layout_style, parley, quantize);
+        style_cache.insert(
+            key,
+            CachedInlineStyle {
+                unresolved_base: entry.unresolved_base.clone(),
+                resolved_default: entry.resolved_default.clone(),
+                default_metrics: entry.default_metrics,
+                default_strut: entry.default_strut,
+            },
+        );
+        return entry;
+    }
+    build_cached_inline_style(layout_style, parley, quantize)
+}
+
+fn build_cached_inline_style(
+    layout_style: &crate::ResolvedLayoutStyle,
+    parley: &mut crate::text::ParleyDocumentServices,
+    quantize: bool,
+) -> CachedInlineStyle {
+    let base_style = layout_style.parley_text_style();
+    let requires_character_resolution = parley.requires_character_font_resolution(&base_style);
+    let (unresolved_base, mut resolved_default) = if requires_character_resolution {
+        (Some(base_style.clone()), base_style)
+    } else {
+        (None, base_style)
+    };
+    parley.resolve_font_families(&mut resolved_default, None);
+    let default_metrics = parley.inline_font_metrics(&resolved_default, None);
+    let default_strut = default_metrics.map(|metrics| inline_strut_metrics(metrics, quantize));
+    CachedInlineStyle {
+        unresolved_base,
+        resolved_default,
+        default_metrics,
+        default_strut,
+    }
+}
+
 pub(crate) fn prepare_inline_contexts<N>(
     world: &mut LayoutWorld<N>,
     services: &mut DocumentLayoutServices,
@@ -1559,6 +1760,7 @@ pub(crate) fn prepare_inline_contexts<N>(
         .filter(|id| world.boxes[id.index()].inline_formatting_context)
         .collect::<Vec<_>>();
     let mut initialized = false;
+    let mut style_cache = HashMap::<usize, CachedInlineStyle>::new();
     for owner in owners {
         // A normal inline descendant is already flattened into the ancestor's
         // Parley tree. Atomic inline boxes still establish their own inner IFC.
@@ -1570,7 +1772,7 @@ pub(crate) fn prepare_inline_contexts<N>(
             continue;
         }
         let parley = services.parley_mut();
-        let context = input.build(world, parley);
+        let context = input.build(world, parley, &mut style_cache);
         world.boxes[owner.index()].inline_layout = Some(context);
         initialized = true;
     }
@@ -1591,9 +1793,11 @@ fn intern_resolved_inline_style(
     styles: &mut Vec<TextStyle<'static, 'static, TextBrush>>,
     style_parents: &mut Vec<LayoutBoxId>,
     style_samples: &mut Vec<Option<char>>,
+    style_default_metrics: &mut Vec<Option<InlineFontMetrics>>,
     style: TextStyle<'static, 'static, TextBrush>,
     structural_parent: LayoutBoxId,
     sample: Option<char>,
+    default_metrics: Option<InlineFontMetrics>,
 ) -> usize {
     let style_slot = styles
         .iter()
@@ -1606,10 +1810,14 @@ fn intern_resolved_inline_style(
             styles.push(style);
             style_parents.push(structural_parent);
             style_samples.push(None);
+            style_default_metrics.push(default_metrics);
             index
         });
     if style_samples[style_slot].is_none() {
         style_samples[style_slot] = sample;
+    }
+    if style_default_metrics[style_slot].is_none() {
+        style_default_metrics[style_slot] = default_metrics;
     }
     style_slot
 }
@@ -1634,41 +1842,44 @@ impl InlineBuildInput {
         mut self,
         world: &LayoutWorld<N>,
         parley: &mut crate::text::ParleyDocumentServices,
+        style_cache: &mut HashMap<usize, CachedInlineStyle>,
     ) -> InlineFormattingContext
     where
         N: Copy + Debug + Eq + Hash,
     {
         let selection = project_inline_selection(world, &self.source_map);
-        let mut root_text_style = world.boxes[self.root_style.index()]
-            .style
-            .parley_text_style();
-        parley.resolve_font_families(&mut root_text_style, None);
         let quantize = true;
+        let root_cached =
+            resolve_inline_style_entry(world, parley, style_cache, self.root_style, quantize);
+        let root_text_style = root_cached.resolved_default;
+        let parent_strut = root_cached.default_strut;
         let mut styles = Vec::new();
         let mut style_parents = Vec::new();
         let mut style_samples = Vec::new();
+        let mut style_default_metrics = Vec::new();
         let mut resolved_runs = Vec::<(Range<usize>, usize)>::new();
         for unit in &self.units {
-            let mut base_style = world.boxes[unit.style_box.index()]
-                .style
-                .parley_text_style();
+            let cached =
+                resolve_inline_style_entry(world, parley, style_cache, unit.style_box, quantize);
             // `vertical-align` belongs to the structural inline box, not to
             // each descendant glyph. Keep glyphs baseline-aligned within their
             // direct box state; closing that state moves the complete subtree.
-            base_style.brush.paint = !unit.control;
             let structural_parent = unit.ancestors.last().copied().unwrap_or(self.root_style);
-            if !parley.requires_character_font_resolution(&base_style) {
+            let Some(mut base_style) = cached.unresolved_base else {
+                let mut resolved_style = cached.resolved_default;
+                resolved_style.brush.paint = !unit.control;
                 let sample = (!unit.control)
                     .then(|| self.text[unit.output_range.clone()].chars().next())
                     .flatten();
-                parley.resolve_font_families(&mut base_style, None);
                 let style_slot = intern_resolved_inline_style(
                     &mut styles,
                     &mut style_parents,
                     &mut style_samples,
-                    base_style,
+                    &mut style_default_metrics,
+                    resolved_style,
                     structural_parent,
                     sample,
+                    cached.default_metrics,
                 );
                 append_resolved_inline_run(
                     &mut resolved_runs,
@@ -1676,7 +1887,8 @@ impl InlineBuildInput {
                     style_slot,
                 );
                 continue;
-            }
+            };
+            base_style.brush.paint = !unit.control;
             for (relative_start, character) in self.text[unit.output_range.clone()].char_indices() {
                 let start = unit.output_range.start + relative_start;
                 let end = start + character.len_utf8();
@@ -1686,9 +1898,11 @@ impl InlineBuildInput {
                     &mut styles,
                     &mut style_parents,
                     &mut style_samples,
+                    &mut style_default_metrics,
                     style,
                     structural_parent,
                     (!unit.control).then_some(character),
+                    None,
                 );
                 append_resolved_inline_run(&mut resolved_runs, start..end, style_slot);
             }
@@ -1704,7 +1918,7 @@ impl InlineBuildInput {
             .map(|style| builder.push_style(style.clone()))
             .collect::<Vec<_>>();
         if resolved_runs.is_empty() {
-            let style_index = builder.push_style(root_text_style.clone());
+            let style_index = builder.push_style(root_text_style);
             builder.push_style_run(style_index, 0..0);
         } else {
             for (range, style_slot) in &resolved_runs {
@@ -1724,9 +1938,11 @@ impl InlineBuildInput {
         let font_metrics = styles
             .iter()
             .zip(style_samples)
-            .map(|(style, sample)| parley.inline_font_metrics(style, sample))
+            .zip(style_default_metrics)
+            .map(|((style, sample), cached_default)| {
+                cached_default.or_else(|| parley.inline_font_metrics(style, sample))
+            })
             .collect();
-        let parent_strut = measure_inline_strut(parley, root_text_style.clone(), quantize);
         let mut structural_boxes = Vec::new();
         for (_, object, _) in &self.objects {
             if object.role != InlineObjectRole::StartEdge
@@ -1736,13 +1952,13 @@ impl InlineBuildInput {
             {
                 continue;
             }
-            let mut style = world.boxes[object.box_id.index()].style.parley_text_style();
-            parley.resolve_font_families(&mut style, None);
+            let cached =
+                resolve_inline_style_entry(world, parley, style_cache, object.box_id, quantize);
             structural_boxes.push(InlineStructuralBox {
                 box_id: object.box_id,
                 parent: object.ancestors.last().copied().unwrap_or(self.root_style),
                 vertical_align: object.vertical_align,
-                strut: measure_inline_strut(parley, style, quantize),
+                strut: cached.default_strut,
                 include_used_font_metrics: world.boxes[object.box_id.index()]
                     .style
                     .includes_used_font_metrics(),
@@ -1775,15 +1991,6 @@ impl InlineBuildInput {
     }
 }
 
-fn measure_inline_strut(
-    parley: &mut crate::text::ParleyDocumentServices,
-    style: TextStyle<'static, 'static, TextBrush>,
-    quantize: bool,
-) -> Option<InlineStrutMetrics> {
-    let metrics = parley.inline_font_metrics(&style, None)?;
-    Some(inline_strut_metrics(metrics, quantize))
-}
-
 fn inline_strut_metrics(metrics: InlineFontMetrics, quantize: bool) -> InlineStrutMetrics {
     let (ascent, descent, leading_above, leading_below) = if quantize {
         let ascent = metrics.ascent.round();
@@ -1803,6 +2010,51 @@ fn inline_strut_metrics(metrics: InlineFontMetrics, quantize: bool) -> InlineStr
         text_descent: descent,
         x_height: metrics.x_height,
     }
+}
+
+fn utf16_offset_to_output_start(entry: &InlineSourceMapEntry, utf16_offset: usize) -> usize {
+    if entry.verbatim_stride == 0 {
+        return entry.output_range.start;
+    }
+    let delta = utf16_offset.saturating_sub(entry.source_utf16_range.start);
+    let byte_delta = match entry.verbatim_stride {
+        1 => delta,
+        2 => delta.saturating_mul(2),
+        3 => delta.saturating_mul(3),
+        4 => (delta / 2).saturating_mul(4),
+        _ => unreachable!("invalid verbatim UTF-8 stride"),
+    };
+    entry
+        .output_range
+        .start
+        .saturating_add(byte_delta)
+        .min(entry.output_range.end)
+}
+
+fn utf16_offset_to_output_end(entry: &InlineSourceMapEntry, utf16_offset: usize) -> usize {
+    if entry.verbatim_stride == 0 {
+        return entry.output_range.end;
+    }
+    let delta = utf16_offset
+        .saturating_sub(entry.source_utf16_range.start)
+        .min(
+            entry
+                .source_utf16_range
+                .end
+                .saturating_sub(entry.source_utf16_range.start),
+        );
+    let byte_delta = match entry.verbatim_stride {
+        1 => delta,
+        2 => delta.saturating_mul(2),
+        3 => delta.saturating_mul(3),
+        4 => delta.div_ceil(2).saturating_mul(4),
+        _ => unreachable!("invalid verbatim UTF-8 stride"),
+    };
+    entry
+        .output_range
+        .start
+        .saturating_add(byte_delta)
+        .min(entry.output_range.end)
 }
 
 fn project_inline_selection<N>(
@@ -1831,12 +2083,12 @@ where
         if !ranges_overlap(&entry.source_utf16_range, &selected) {
             continue;
         }
-        selected_start = Some(selected_start.map_or(entry.output_range.start, |start| {
-            start.min(entry.output_range.start)
-        }));
-        selected_end = Some(selected_end.map_or(entry.output_range.end, |end| {
-            end.max(entry.output_range.end)
-        }));
+        let overlap_start = selected.start.max(entry.source_utf16_range.start);
+        let overlap_end = selected.end.min(entry.source_utf16_range.end);
+        let out_start = utf16_offset_to_output_start(entry, overlap_start);
+        let out_end = utf16_offset_to_output_end(entry, overlap_end);
+        selected_start = Some(selected_start.map_or(out_start, |start| start.min(out_start)));
+        selected_end = Some(selected_end.map_or(out_end, |end| end.max(out_end)));
     }
 
     match (selected_start, selected_end) {
@@ -1860,7 +2112,7 @@ fn caret_output_offset(
     }
     for entry in &entries {
         if utf16_offset < entry.source_utf16_range.end {
-            return Some(entry.output_range.start);
+            return Some(utf16_offset_to_output_start(entry, utf16_offset));
         }
         if utf16_offset == entry.source_utf16_range.end {
             return Some(entry.output_range.end);
@@ -1982,10 +2234,12 @@ fn collect_box<N>(
 struct PendingWhitespace {
     output_index: usize,
     unit_index: usize,
+    source_map_index: usize,
     object_index: usize,
     style_box: LayoutBoxId,
     ancestors: Vec<LayoutBoxId>,
     sources: Vec<SourceOrigin>,
+    single_verbatim_space: bool,
     contains_segment_break: bool,
 }
 
@@ -1996,10 +2250,51 @@ struct PendingCarriageReturn {
     origin: SourceOrigin,
 }
 
+enum CharacterOrigins {
+    None,
+    Single {
+        origin: SourceOrigin,
+        verbatim_stride: u8,
+    },
+    Pair(SourceOrigin, SourceOrigin),
+}
+
+struct TransformedChars {
+    chars: [char; 4],
+    len: u8,
+}
+
+impl TransformedChars {
+    const fn single(character: char) -> Self {
+        Self {
+            chars: [character, '\0', '\0', '\0'],
+            len: 1,
+        }
+    }
+
+    fn from_iter(iter: impl Iterator<Item = char>) -> Self {
+        let mut chars = ['\0'; 4];
+        let mut len = 0u8;
+        for character in iter {
+            debug_assert!((len as usize) < chars.len());
+            if (len as usize) < chars.len() {
+                chars[len as usize] = character;
+                len += 1;
+            }
+        }
+        Self { chars, len }
+    }
+
+    fn as_slice(&self) -> &[char] {
+        &self.chars[..self.len as usize]
+    }
+}
+
 struct InlineNormalizer {
     root_style: LayoutBoxId,
     text: String,
     units: Vec<InlineTextUnit>,
+    source_map: Vec<InlineSourceMapEntry>,
     objects: Vec<(usize, InlineObject, InlineBoxKind)>,
     pending: Option<PendingWhitespace>,
     pending_carriage_return: Option<PendingCarriageReturn>,
@@ -2013,6 +2308,7 @@ impl InlineNormalizer {
             root_style,
             text: String::new(),
             units: Vec::new(),
+            source_map: Vec::new(),
             objects: Vec::new(),
             pending: None,
             pending_carriage_return: None,
@@ -2029,6 +2325,7 @@ impl InlineNormalizer {
         transform: InlineTextTransform,
         ancestors: &[LayoutBoxId],
     ) {
+        self.text.reserve(text.len());
         let mut utf16_offset = 0;
         let mut characters = text.char_indices().peekable();
         if let Some(pending) = self.pending_carriage_return.take() {
@@ -2040,14 +2337,14 @@ impl InlineNormalizer {
                     '\n',
                     pending.mode,
                     &pending.ancestors,
-                    vec![
+                    CharacterOrigins::Pair(
                         pending.origin,
                         SourceOrigin {
                             box_id,
                             byte_range: byte_offset..byte_offset + '\n'.len_utf8(),
                             utf16_range: 0..utf16_end,
                         },
-                    ],
+                    ),
                 );
                 utf16_offset = utf16_end;
             } else {
@@ -2056,7 +2353,10 @@ impl InlineNormalizer {
                     '\n',
                     pending.mode,
                     &pending.ancestors,
-                    vec![pending.origin],
+                    CharacterOrigins::Single {
+                        origin: pending.origin,
+                        verbatim_stride: 0,
+                    },
                 );
             }
         }
@@ -2078,14 +2378,14 @@ impl InlineNormalizer {
                         '\n',
                         mode,
                         ancestors,
-                        vec![
+                        CharacterOrigins::Pair(
                             origin,
                             SourceOrigin {
                                 box_id,
                                 byte_range: next_byte..next_byte + '\n'.len_utf8(),
                                 utf16_range: utf16_offset..lf_utf16_end,
                             },
-                        ],
+                        ),
                     );
                     utf16_offset = lf_utf16_end;
                     continue;
@@ -2101,23 +2401,56 @@ impl InlineNormalizer {
                 }
             }
             let transformed = self.transform_char(source_char, transform);
-            for character in transformed {
-                self.push_character(box_id, character, mode, ancestors, vec![origin.clone()]);
+            let slice = transformed.as_slice();
+            if slice.len() == 1 {
+                let character = slice[0];
+                let verbatim_stride = if character == source_char {
+                    character.len_utf8() as u8
+                } else {
+                    0
+                };
+                self.push_character(
+                    box_id,
+                    character,
+                    mode,
+                    ancestors,
+                    CharacterOrigins::Single {
+                        origin,
+                        verbatim_stride,
+                    },
+                );
+            } else {
+                for &character in slice {
+                    self.push_character(
+                        box_id,
+                        character,
+                        mode,
+                        ancestors,
+                        CharacterOrigins::Single {
+                            origin: origin.clone(),
+                            verbatim_stride: 0,
+                        },
+                    );
+                }
             }
         }
     }
 
-    fn transform_char(&mut self, character: char, transform: InlineTextTransform) -> Vec<char> {
+    fn transform_char(
+        &mut self,
+        character: char,
+        transform: InlineTextTransform,
+    ) -> TransformedChars {
         let transformed = match transform {
-            InlineTextTransform::None => vec![character],
-            InlineTextTransform::Uppercase => character.to_uppercase().collect(),
-            InlineTextTransform::Lowercase => character.to_lowercase().collect(),
+            InlineTextTransform::None => TransformedChars::single(character),
+            InlineTextTransform::Uppercase => TransformedChars::from_iter(character.to_uppercase()),
+            InlineTextTransform::Lowercase => TransformedChars::from_iter(character.to_lowercase()),
             InlineTextTransform::Capitalize
                 if self.capitalize_word_start && character.is_alphabetic() =>
             {
-                character.to_uppercase().collect()
+                TransformedChars::from_iter(character.to_uppercase())
             }
-            InlineTextTransform::Capitalize => vec![character],
+            InlineTextTransform::Capitalize => TransformedChars::single(character),
         };
         if character.is_alphanumeric() {
             self.capitalize_word_start = false;
@@ -2133,67 +2466,188 @@ impl InlineNormalizer {
         character: char,
         mode: InlineWhiteSpaceCollapse,
         ancestors: &[LayoutBoxId],
-        sources: Vec<SourceOrigin>,
+        origins: CharacterOrigins,
     ) {
         let is_segment_break = matches!(character, '\n' | '\r' | '\u{000C}');
         let collapsible = character == ' ' || character == '\t' || is_segment_break;
         match mode {
             InlineWhiteSpaceCollapse::Collapse if collapsible => {
-                self.queue_whitespace(style_box, ancestors, sources, is_segment_break);
+                let is_verbatim_ascii_space = matches!(
+                    origins,
+                    CharacterOrigins::Single {
+                        verbatim_stride: 1,
+                        ..
+                    }
+                ) && character == ' ';
+                self.queue_whitespace(
+                    style_box,
+                    ancestors,
+                    origins,
+                    is_verbatim_ascii_space,
+                    is_segment_break,
+                );
             }
             InlineWhiteSpaceCollapse::PreserveBreaks if is_segment_break => {
                 self.pending = None;
-                self.append_unit(style_box, '\n', ancestors, sources, false);
+                let origins = if character == '\n' {
+                    origins
+                } else {
+                    clear_verbatim_stride(origins)
+                };
+                self.append_unit(style_box, '\n', ancestors, origins, false, false);
                 self.line_has_content = false;
             }
             InlineWhiteSpaceCollapse::PreserveBreaks if collapsible => {
-                self.queue_whitespace(style_box, ancestors, sources, false);
+                let is_verbatim_ascii_space = matches!(
+                    origins,
+                    CharacterOrigins::Single {
+                        verbatim_stride: 1,
+                        ..
+                    }
+                ) && character == ' ';
+                self.queue_whitespace(
+                    style_box,
+                    ancestors,
+                    origins,
+                    is_verbatim_ascii_space,
+                    false,
+                );
             }
             InlineWhiteSpaceCollapse::Preserve | InlineWhiteSpaceCollapse::BreakSpaces => {
                 self.flush_pending();
-                let character = if matches!(character, '\r' | '\u{000C}') {
-                    '\n'
+                let (character, origins) = if matches!(character, '\r' | '\u{000C}') {
+                    ('\n', clear_verbatim_stride(origins))
                 } else {
-                    character
+                    (character, origins)
                 };
-                self.append_unit(style_box, character, ancestors, sources, false);
+                self.append_unit(style_box, character, ancestors, origins, false, false);
                 if mode == InlineWhiteSpaceCollapse::BreakSpaces && character == ' ' {
                     // Parley 0.10 has no CSS `break-spaces` mode. U+200B adds
                     // the required opportunity after every preserved space;
                     // its control brush keeps it out of paint and source
                     // fragments while the actual space remains measurable.
-                    let unit_index = self.units.len();
-                    self.append_unit(style_box, '\u{200B}', ancestors, Vec::new(), true);
-                    self.units[unit_index].break_spaces_opportunity = true;
+                    self.append_unit(
+                        style_box,
+                        '\u{200B}',
+                        ancestors,
+                        CharacterOrigins::None,
+                        true,
+                        true,
+                    );
                 }
                 self.line_has_content = character != '\n';
             }
             InlineWhiteSpaceCollapse::Collapse | InlineWhiteSpaceCollapse::PreserveBreaks => {
                 self.flush_pending();
-                self.append_unit(style_box, character, ancestors, sources, false);
+                self.append_unit(style_box, character, ancestors, origins, false, false);
                 self.line_has_content = true;
             }
         }
+    }
+
+    fn push_pending_origin(sources: &mut Vec<SourceOrigin>, origin: SourceOrigin) {
+        if let Some(last) = sources.last_mut()
+            && last.box_id == origin.box_id
+            && last.byte_range.end == origin.byte_range.start
+            && last.utf16_range.end == origin.utf16_range.start
+        {
+            last.byte_range.end = origin.byte_range.end;
+            last.utf16_range.end = origin.utf16_range.end;
+            return;
+        }
+        sources.push(origin);
     }
 
     fn queue_whitespace(
         &mut self,
         style_box: LayoutBoxId,
         ancestors: &[LayoutBoxId],
-        sources: Vec<SourceOrigin>,
+        origins: CharacterOrigins,
+        is_verbatim_ascii_space: bool,
         segment_break: bool,
     ) {
+        let already_pending = self.pending.is_some();
         let pending = self.pending.get_or_insert_with(|| PendingWhitespace {
             output_index: self.text.len(),
             unit_index: self.units.len(),
+            source_map_index: self.source_map.len(),
             object_index: self.objects.len(),
             style_box,
             ancestors: ancestors.to_vec(),
             sources: Vec::new(),
+            single_verbatim_space: is_verbatim_ascii_space,
             contains_segment_break: false,
         });
-        pending.sources.extend(sources);
+        if already_pending {
+            pending.single_verbatim_space = false;
+        }
+        match origins {
+            CharacterOrigins::None => {}
+            CharacterOrigins::Single { origin, .. } => {
+                Self::push_pending_origin(&mut pending.sources, origin);
+            }
+            CharacterOrigins::Pair(first, second) => {
+                pending.single_verbatim_space = false;
+                Self::push_pending_origin(&mut pending.sources, first);
+                Self::push_pending_origin(&mut pending.sources, second);
+            }
+        }
         pending.contains_segment_break |= segment_break;
+    }
+
+    fn append_or_coalesce_unit(
+        &mut self,
+        output_range: Range<usize>,
+        style_box: LayoutBoxId,
+        ancestors: &[LayoutBoxId],
+        control: bool,
+        break_spaces_opportunity: bool,
+    ) {
+        if let Some(last) = self.units.last_mut()
+            && last.output_range.end == output_range.start
+            && last.style_box == style_box
+            && last.control == control
+            && last.break_spaces_opportunity == break_spaces_opportunity
+            && last.ancestors.as_slice() == ancestors
+        {
+            last.output_range.end = output_range.end;
+            return;
+        }
+        self.units.push(InlineTextUnit {
+            output_range,
+            style_box,
+            ancestors: ancestors.to_vec(),
+            control,
+            break_spaces_opportunity,
+        });
+    }
+
+    fn append_or_coalesce_source_map(
+        &mut self,
+        output_range: Range<usize>,
+        origin: SourceOrigin,
+        verbatim_stride: u8,
+    ) {
+        if verbatim_stride != 0
+            && let Some(last) = self.source_map.last_mut()
+            && last.verbatim_stride == verbatim_stride
+            && last.box_id == origin.box_id
+            && last.output_range.end == output_range.start
+            && last.source_byte_range.end == origin.byte_range.start
+            && last.source_utf16_range.end == origin.utf16_range.start
+        {
+            last.output_range.end = output_range.end;
+            last.source_byte_range.end = origin.byte_range.end;
+            last.source_utf16_range.end = origin.utf16_range.end;
+            return;
+        }
+        self.source_map.push(InlineSourceMapEntry {
+            output_range,
+            box_id: origin.box_id,
+            source_byte_range: origin.byte_range,
+            source_utf16_range: origin.utf16_range,
+            verbatim_stride,
+        });
     }
 
     fn flush_pending(&mut self) {
@@ -2201,6 +2655,28 @@ impl InlineNormalizer {
             return;
         };
         if !self.line_has_content {
+            return;
+        }
+
+        let verbatim_stride = u8::from(pending.single_verbatim_space && pending.sources.len() == 1);
+        if pending.output_index == self.text.len()
+            && pending.unit_index == self.units.len()
+            && pending.source_map_index == self.source_map.len()
+            && pending.object_index == self.objects.len()
+        {
+            let start = self.text.len();
+            self.text.push(' ');
+            let range = start..self.text.len();
+            self.append_or_coalesce_unit(
+                range.clone(),
+                pending.style_box,
+                &pending.ancestors,
+                false,
+                false,
+            );
+            for origin in pending.sources {
+                self.append_or_coalesce_source_map(range.clone(), origin, verbatim_stride);
+            }
             return;
         }
 
@@ -2214,26 +2690,49 @@ impl InlineNormalizer {
             unit.output_range.start += 1;
             unit.output_range.end += 1;
         }
+        for entry in &mut self.source_map[pending.source_map_index..] {
+            entry.output_range.start += 1;
+            entry.output_range.end += 1;
+        }
         for (byte_index, _, _) in &mut self.objects[pending.object_index..] {
             *byte_index += 1;
         }
+        let range = pending.output_index..pending.output_index + 1;
         self.units.insert(
             pending.unit_index,
             InlineTextUnit {
-                output_range: pending.output_index..pending.output_index + 1,
+                output_range: range.clone(),
                 style_box: pending.style_box,
                 ancestors: pending.ancestors,
-                sources: pending.sources,
                 control: false,
                 break_spaces_opportunity: false,
             },
         );
+        let inserted = pending
+            .sources
+            .into_iter()
+            .map(|origin| InlineSourceMapEntry {
+                output_range: range.clone(),
+                box_id: origin.box_id,
+                source_byte_range: origin.byte_range,
+                source_utf16_range: origin.utf16_range,
+                verbatim_stride,
+            });
+        self.source_map
+            .splice(pending.source_map_index..pending.source_map_index, inserted);
     }
 
     fn hard_break(&mut self, box_id: LayoutBoxId, ancestors: &[LayoutBoxId]) {
         self.flush_pending_carriage_return();
         self.pending = None;
-        self.append_unit(box_id, '\n', ancestors, Vec::new(), false);
+        self.append_unit(
+            box_id,
+            '\n',
+            ancestors,
+            CharacterOrigins::None,
+            false,
+            false,
+        );
         self.line_has_content = false;
         self.capitalize_word_start = true;
     }
@@ -2249,8 +2748,15 @@ impl InlineNormalizer {
         // CSS Writing Modes injects the opening bidi controls outside the
         // inline box boundary. Keep the opaque item order aligned with
         // Blink's InlineItemsBuilder: enter bidi context, then open the tag.
-        for control in bidi_open(bidi, direction) {
-            self.append_unit(box_id, control, ancestors, Vec::new(), true);
+        for &control in bidi_open(bidi, direction) {
+            self.append_unit(
+                box_id,
+                control,
+                ancestors,
+                CharacterOrigins::None,
+                true,
+                false,
+            );
         }
         self.push_object(
             box_id,
@@ -2276,8 +2782,15 @@ impl InlineNormalizer {
             ancestors,
             vertical_align,
         );
-        for control in bidi_close(bidi) {
-            self.append_unit(box_id, control, ancestors, Vec::new(), true);
+        for &control in bidi_close(bidi) {
+            self.append_unit(
+                box_id,
+                control,
+                ancestors,
+                CharacterOrigins::None,
+                true,
+                false,
+            );
         }
     }
 
@@ -2314,42 +2827,44 @@ impl InlineNormalizer {
         style_box: LayoutBoxId,
         character: char,
         ancestors: &[LayoutBoxId],
-        sources: Vec<SourceOrigin>,
+        origins: CharacterOrigins,
         control: bool,
+        break_spaces_opportunity: bool,
     ) {
         let start = self.text.len();
         self.text.push(character);
-        self.units.push(InlineTextUnit {
-            output_range: start..self.text.len(),
+        let range = start..self.text.len();
+        self.append_or_coalesce_unit(
+            range.clone(),
             style_box,
-            ancestors: ancestors.to_vec(),
-            sources,
+            ancestors,
             control,
-            break_spaces_opportunity: false,
-        });
+            break_spaces_opportunity,
+        );
+        match origins {
+            CharacterOrigins::None => {}
+            CharacterOrigins::Single {
+                origin,
+                verbatim_stride,
+            } => {
+                self.append_or_coalesce_source_map(range, origin, verbatim_stride);
+            }
+            CharacterOrigins::Pair(first, second) => {
+                self.append_or_coalesce_source_map(range.clone(), first, 0);
+                self.append_or_coalesce_source_map(range, second, 0);
+            }
+        }
     }
 
     fn finish(mut self) -> InlineBuildInput {
         self.flush_pending_carriage_return();
         // Pending collapsed whitespace at the end of an IFC is discarded.
         self.pending = None;
-        let source_map = self
-            .units
-            .iter()
-            .flat_map(|unit| {
-                unit.sources.iter().map(|source| InlineSourceMapEntry {
-                    output_range: unit.output_range.clone(),
-                    box_id: source.box_id,
-                    source_byte_range: source.byte_range.clone(),
-                    source_utf16_range: source.utf16_range.clone(),
-                })
-            })
-            .collect();
         InlineBuildInput {
             text: self.text,
             units: self.units,
             objects: self.objects,
-            source_map,
+            source_map: self.source_map,
             root_style: self.root_style,
         }
     }
@@ -2363,32 +2878,45 @@ impl InlineNormalizer {
             '\n',
             pending.mode,
             &pending.ancestors,
-            vec![pending.origin],
+            CharacterOrigins::Single {
+                origin: pending.origin,
+                verbatim_stride: 0,
+            },
         );
     }
 }
 
-fn bidi_open(bidi: InlineUnicodeBidi, direction: InlineDirection) -> Vec<char> {
-    let (embed, override_control, isolate) = match direction {
-        InlineDirection::Ltr => ('\u{202A}', '\u{202D}', '\u{2066}'),
-        InlineDirection::Rtl => ('\u{202B}', '\u{202E}', '\u{2067}'),
-    };
-    match bidi {
-        InlineUnicodeBidi::Normal => Vec::new(),
-        InlineUnicodeBidi::Embed => vec![embed],
-        InlineUnicodeBidi::Isolate => vec![isolate],
-        InlineUnicodeBidi::BidiOverride => vec![override_control],
-        InlineUnicodeBidi::IsolateOverride => vec![isolate, override_control],
-        InlineUnicodeBidi::Plaintext => vec!['\u{2068}'],
+fn clear_verbatim_stride(origins: CharacterOrigins) -> CharacterOrigins {
+    match origins {
+        CharacterOrigins::Single { origin, .. } => CharacterOrigins::Single {
+            origin,
+            verbatim_stride: 0,
+        },
+        other => other,
     }
 }
 
-fn bidi_close(bidi: InlineUnicodeBidi) -> Vec<char> {
+fn bidi_open(bidi: InlineUnicodeBidi, direction: InlineDirection) -> &'static [char] {
+    match (bidi, direction) {
+        (InlineUnicodeBidi::Normal, _) => &[],
+        (InlineUnicodeBidi::Embed, InlineDirection::Ltr) => &['\u{202A}'],
+        (InlineUnicodeBidi::Embed, InlineDirection::Rtl) => &['\u{202B}'],
+        (InlineUnicodeBidi::Isolate, InlineDirection::Ltr) => &['\u{2066}'],
+        (InlineUnicodeBidi::Isolate, InlineDirection::Rtl) => &['\u{2067}'],
+        (InlineUnicodeBidi::BidiOverride, InlineDirection::Ltr) => &['\u{202D}'],
+        (InlineUnicodeBidi::BidiOverride, InlineDirection::Rtl) => &['\u{202E}'],
+        (InlineUnicodeBidi::IsolateOverride, InlineDirection::Ltr) => &['\u{2066}', '\u{202D}'],
+        (InlineUnicodeBidi::IsolateOverride, InlineDirection::Rtl) => &['\u{2067}', '\u{202E}'],
+        (InlineUnicodeBidi::Plaintext, _) => &['\u{2068}'],
+    }
+}
+
+fn bidi_close(bidi: InlineUnicodeBidi) -> &'static [char] {
     match bidi {
-        InlineUnicodeBidi::Normal => Vec::new(),
-        InlineUnicodeBidi::Embed | InlineUnicodeBidi::BidiOverride => vec!['\u{202C}'],
-        InlineUnicodeBidi::Isolate | InlineUnicodeBidi::Plaintext => vec!['\u{2069}'],
-        InlineUnicodeBidi::IsolateOverride => vec!['\u{202C}', '\u{2069}'],
+        InlineUnicodeBidi::Normal => &[],
+        InlineUnicodeBidi::Embed | InlineUnicodeBidi::BidiOverride => &['\u{202C}'],
+        InlineUnicodeBidi::Isolate | InlineUnicodeBidi::Plaintext => &['\u{2069}'],
+        InlineUnicodeBidi::IsolateOverride => &['\u{202C}', '\u{2069}'],
     }
 }
 
@@ -2407,6 +2935,7 @@ mod tests {
             box_id: LayoutBoxId::from_index(1),
             source_byte_range: 0..1,
             source_utf16_range: 0..1,
+            verbatim_stride: 0,
         };
         let entries = vec![
             source(0..1),
@@ -2732,24 +3261,28 @@ mod tests {
                     box_id: first,
                     source_byte_range: 0..1,
                     source_utf16_range: 0..1,
+                    verbatim_stride: 1,
                 },
                 InlineSourceMapEntry {
                     output_range: 1..2,
                     box_id: first,
                     source_byte_range: 1..2,
                     source_utf16_range: 1..2,
+                    verbatim_stride: 0,
                 },
                 InlineSourceMapEntry {
                     output_range: 1..2,
                     box_id: second,
                     source_byte_range: 0..1,
                     source_utf16_range: 0..1,
+                    verbatim_stride: 0,
                 },
                 InlineSourceMapEntry {
                     output_range: 2..3,
                     box_id: second,
                     source_byte_range: 1..2,
                     source_utf16_range: 1..2,
+                    verbatim_stride: 1,
                 },
             ]
         );
@@ -2798,12 +3331,21 @@ mod tests {
                 .count(),
             2
         );
-        assert_eq!(input.source_map.len(), 4);
+        assert_eq!(input.source_map.len(), 3);
+        assert_eq!(input.source_map[0].output_range, 0..2);
+        assert_eq!(input.source_map[0].source_byte_range, 0..2);
+        assert_eq!(input.source_map[0].source_utf16_range, 0..2);
+        assert_eq!(input.source_map[1].output_range, 5..6);
+        assert_eq!(input.source_map[1].source_byte_range, 2..3);
+        assert_eq!(input.source_map[1].source_utf16_range, 2..3);
+        assert_eq!(input.source_map[2].output_range, 9..10);
+        assert_eq!(input.source_map[2].source_byte_range, 3..4);
+        assert_eq!(input.source_map[2].source_utf16_range, 3..4);
         assert!(
             input
                 .source_map
                 .iter()
-                .all(|entry| { &input.text[entry.output_range.clone()] != "\u{200B}" })
+                .all(|entry| { !input.text[entry.output_range.clone()].contains('\u{200B}') })
         );
     }
 
@@ -2915,5 +3457,164 @@ mod tests {
         assert_eq!(input.source_map[2].output_range, 2..6);
         assert_eq!(input.source_map[2].source_byte_range, 2..6);
         assert_eq!(input.source_map[2].source_utf16_range, 1..3);
+    }
+
+    #[test]
+    fn normalizer_coalesces_contiguous_runs_and_preserves_multibyte_utf16_offsets() {
+        let ascii = LayoutBoxId::from_index(1);
+        let input = normalize(
+            &[(ascii, "hello world from moli")],
+            InlineWhiteSpaceCollapse::Collapse,
+            InlineTextTransform::None,
+        );
+        assert_eq!(input.text, "hello world from moli");
+        assert_eq!(input.units.len(), 1);
+        assert_eq!(input.units[0].output_range, 0..21);
+        assert_eq!(input.source_map.len(), 1);
+        assert_eq!(input.source_map[0].output_range, 0..21);
+        assert_eq!(input.source_map[0].source_byte_range, 0..21);
+        assert_eq!(input.source_map[0].source_utf16_range, 0..21);
+        assert_eq!(input.source_map[0].verbatim_stride, 1);
+
+        let mixed = LayoutBoxId::from_index(2);
+        let mixed_text = "AB\u{4e2d}\u{6587}\u{1f642}\u{1f643}C";
+        let mixed_input = normalize(
+            &[(mixed, mixed_text)],
+            InlineWhiteSpaceCollapse::Collapse,
+            InlineTextTransform::None,
+        );
+        assert_eq!(mixed_input.units.len(), 1);
+        assert_eq!(mixed_input.source_map.len(), 4);
+        assert_eq!(mixed_input.source_map[0].verbatim_stride, 1);
+        assert_eq!(mixed_input.source_map[0].source_utf16_range, 0..2);
+        assert_eq!(mixed_input.source_map[1].verbatim_stride, 3);
+        assert_eq!(mixed_input.source_map[1].source_byte_range, 2..8);
+        assert_eq!(mixed_input.source_map[1].source_utf16_range, 2..4);
+        assert_eq!(mixed_input.source_map[2].verbatim_stride, 4);
+        assert_eq!(mixed_input.source_map[2].source_byte_range, 8..16);
+        assert_eq!(mixed_input.source_map[2].source_utf16_range, 4..8);
+        assert_eq!(mixed_input.source_map[3].verbatim_stride, 1);
+        assert_eq!(mixed_input.source_map[3].source_byte_range, 16..17);
+        assert_eq!(mixed_input.source_map[3].source_utf16_range, 8..9);
+
+        // Verify exact sub-run cluster mapping & caret UTF-16 -> UTF-8 projection.
+        assert_eq!(
+            map_cluster_to_source(&mixed_input.source_map[1], &(5..8)),
+            (5..8, 3..4)
+        );
+        assert_eq!(
+            map_cluster_to_source(&mixed_input.source_map[2], &(12..16)),
+            (12..16, 6..8)
+        );
+        assert_eq!(
+            caret_output_offset(&mixed_input.source_map, mixed, 0),
+            Some(0)
+        );
+        assert_eq!(
+            caret_output_offset(&mixed_input.source_map, mixed, 3),
+            Some(5)
+        );
+        assert_eq!(
+            caret_output_offset(&mixed_input.source_map, mixed, 6),
+            Some(12)
+        );
+        assert_eq!(
+            caret_output_offset(&mixed_input.source_map, mixed, 9),
+            Some(17)
+        );
+    }
+
+    #[test]
+    fn build_inline_fragments_merges_contiguous_runs_per_line_and_splits_on_wrap() {
+        let root = LayoutBoxId::from_index(0);
+        let text_box = LayoutBoxId::from_index(1);
+        let sample = "alpha beta gamma";
+        let input = normalize(
+            &[(text_box, sample)],
+            InlineWhiteSpaceCollapse::Collapse,
+            InlineTextTransform::None,
+        );
+
+        let mut font_context = parley::FontContext::new();
+        let mut layout_context = parley::LayoutContext::<TextBrush>::new();
+        let mut builder =
+            layout_context.style_run_builder(&mut font_context, &input.text, 1.0, true);
+        let style = builder.push_style(TextStyle {
+            font_size: 16.0,
+            ..TextStyle::default()
+        });
+        builder.push_style_run(style, ..);
+        let mut single_line_layout = builder.build(&input.text);
+        let mut wrapped_layout = single_line_layout.clone();
+        single_line_layout.break_all_lines(Some(600.0));
+        wrapped_layout.break_all_lines(Some(60.0));
+
+        let context = InlineFormattingContext {
+            root_style: root,
+            measurement_layout: None,
+            laid_out: None,
+            content_widths: InlineContentWidthsMemo::default(),
+            text_units: input.units,
+            source_map: input.source_map,
+            selection: None,
+            objects: Vec::new(),
+            font_metrics: vec![None],
+            parent_strut: None,
+            root_includes_used_font_metrics: false,
+            style_parents: vec![root],
+            structural_boxes: Vec::new(),
+            line_placements: Vec::new(),
+            fragments: InlineFragments::default(),
+        };
+
+        let (single_placements, _) =
+            build_inline_line_placements(&context, &single_line_layout, &[], &[]);
+        let single_fragments =
+            build_inline_fragments(&context, &single_line_layout, &single_placements);
+        assert_eq!(
+            single_fragments.text.len(),
+            1,
+            "a single-line text node must coalesce into one text fragment: {:?}",
+            single_fragments.text
+        );
+        assert_eq!(single_fragments.text[0].box_id, text_box);
+        assert_eq!(single_fragments.text[0].line_index, 0);
+        assert_eq!(single_fragments.text[0].source_byte_range, 0..sample.len());
+        assert_eq!(
+            single_fragments.text[0].source_utf16_range,
+            0..sample.encode_utf16().count()
+        );
+
+        let (wrapped_placements, _) =
+            build_inline_line_placements(&context, &wrapped_layout, &[], &[]);
+        let wrapped_fragments =
+            build_inline_fragments(&context, &wrapped_layout, &wrapped_placements);
+        assert!(
+            wrapped_fragments.lines.len() >= 2,
+            "wrapped fixture must span at least two lines"
+        );
+        assert_eq!(
+            wrapped_fragments.text.len(),
+            wrapped_fragments.lines.len(),
+            "each wrapped line should emit one merged text fragment"
+        );
+        assert_eq!(
+            wrapped_fragments
+                .text
+                .first()
+                .unwrap()
+                .source_byte_range
+                .start,
+            0
+        );
+        assert_eq!(
+            wrapped_fragments.text.last().unwrap().source_byte_range.end,
+            sample.len()
+        );
+        for pair in wrapped_fragments.text.windows(2) {
+            assert!(pair[0].line_index < pair[1].line_index);
+            assert!(pair[0].source_byte_range.end <= pair[1].source_byte_range.start);
+            assert!(pair[0].source_utf16_range.end <= pair[1].source_utf16_range.start);
+        }
     }
 }

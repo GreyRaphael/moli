@@ -1,6 +1,6 @@
 //! The immutable retained tree and its memory-retention boundary.
 
-use std::{fmt::Debug, hash::Hash, ops::Deref};
+use std::{collections::HashMap, fmt::Debug, hash::Hash, ops::Deref};
 
 use crate::LayoutError;
 
@@ -87,13 +87,27 @@ pub const MAX_RETAINED_LAYOUT_FRAGMENTS: usize = 4_000_000;
 /// Maximum estimated allocation capacity retained by one frozen layout tree.
 pub const MAX_RETAINED_LAYOUT_TREE_BYTES: usize = 256 * 1024 * 1024;
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SourceIndexOverflow {
+    pub(crate) extra_geometry_boxes: Vec<LayoutOutputBoxId>,
+    pub(crate) scroll_proxy_boxes: Vec<LayoutOutputBoxId>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SourceIndexEntry {
+    pub(crate) principal_box: Option<LayoutOutputBoxId>,
+    pub(crate) first_geometry_box: Option<LayoutOutputBoxId>,
+    pub(crate) overflow: Option<Box<SourceIndexOverflow>>,
+}
+
 /// Immutable, DOM-independent layout tree produced by one complete pass.
 ///
 /// The box tree is stored densely through parent IDs. Text/inline fragments,
 /// coordinate spaces, clips, and scroll extents are canonical layout data:
 /// they preserve results that cannot be reconstructed after the working tree,
-/// Taffy caches, Parley state, and computed styles are dropped. Source and
-/// hit-test indexes are derived from the box provenance and fragments.
+/// Taffy caches, Parley state, and computed styles are dropped. A compact
+/// source index accelerates per-source CSSOM queries in O(1), while hit-test
+/// candidates are derived from box provenance and fragments on demand.
 pub struct FrozenLayoutTree<N>
 where
     N: Copy + Debug + Eq + Hash,
@@ -108,6 +122,7 @@ where
     /// Source/box relationships for `display: contents` nodes, which own no
     /// principal box but can still nominate rendered descendants for scroll.
     pub scroll_proxy_links: Vec<(N, LayoutOutputBoxId)>,
+    pub(crate) source_index: HashMap<N, SourceIndexEntry>,
     viewport_coordinate_space: FrozenCoordinateSpace,
     pub clip_chain: Vec<LayoutClipNode>,
     embedded_frames: Vec<FrozenEmbeddedFrame<N>>,
@@ -174,12 +189,30 @@ where
                 .saturating_add(fragment_bytes)
                 .saturating_add(grid_bytes)
         });
+        let source_index_overflow_bytes =
+            self.source_index.values().fold(0usize, |bytes, entry| {
+                let Some(overflow) = entry.overflow.as_deref() else {
+                    return bytes;
+                };
+                bytes
+                    .saturating_add(std::mem::size_of::<SourceIndexOverflow>())
+                    .saturating_add(allocation::<LayoutOutputBoxId>(
+                        overflow.extra_geometry_boxes.capacity(),
+                    ))
+                    .saturating_add(allocation::<LayoutOutputBoxId>(
+                        overflow.scroll_proxy_boxes.capacity(),
+                    ))
+            });
         let own_estimated_geometry_bytes = std::mem::size_of::<Self>()
             .saturating_add(allocation::<FrozenLayoutBox<N>>(self.boxes.capacity()))
             .saturating_add(allocation::<LayoutFragment>(self.fragments.capacity()))
             .saturating_add(allocation::<(N, LayoutOutputBoxId)>(
                 self.scroll_proxy_links.capacity(),
             ))
+            .saturating_add(allocation::<(N, SourceIndexEntry)>(
+                self.source_index.capacity(),
+            ))
+            .saturating_add(source_index_overflow_bytes)
             .saturating_add(allocation::<LayoutClipNode>(self.clip_chain.capacity()))
             .saturating_add(allocation::<FrozenEmbeddedFrame<N>>(
                 self.embedded_frames.capacity(),
@@ -344,6 +377,35 @@ where
         embedded_frames: Vec<FrozenEmbeddedFrame<N>>,
         embedded_frames_complete: bool,
     ) -> Self {
+        let mut source_index = HashMap::<N, SourceIndexEntry>::with_capacity(
+            boxes.len().saturating_add(scroll_proxy_links.len()),
+        );
+        for layout_box in &boxes {
+            if let Some(source) = layout_box.principal_source {
+                source_index.entry(source).or_default().principal_box = Some(layout_box.id);
+            }
+            if let Some(source) = layout_box.geometry_source {
+                let entry = source_index.entry(source).or_default();
+                if entry.first_geometry_box.is_none() {
+                    entry.first_geometry_box = Some(layout_box.id);
+                } else {
+                    entry
+                        .overflow
+                        .get_or_insert_with(Default::default)
+                        .extra_geometry_boxes
+                        .push(layout_box.id);
+                }
+            }
+        }
+        for &(proxy_source, box_id) in &scroll_proxy_links {
+            source_index
+                .entry(proxy_source)
+                .or_default()
+                .overflow
+                .get_or_insert_with(Default::default)
+                .scroll_proxy_boxes
+                .push(box_id);
+        }
         Self {
             source_root,
             viewport,
@@ -353,6 +415,7 @@ where
             boxes,
             fragments,
             scroll_proxy_links,
+            source_index,
             viewport_coordinate_space,
             clip_chain,
             embedded_frames,
