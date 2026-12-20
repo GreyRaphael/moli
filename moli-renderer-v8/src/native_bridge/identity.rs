@@ -444,29 +444,23 @@ impl BridgeCachedWrapper {
     }
 }
 
-#[derive(Debug)]
-struct BridgeContextWindowWrapper {
-    wrapper: v8::Global<v8::Object>,
-}
+const CONTEXT_WINDOW_WRAPPER_SLOT: &str = "__moliContextWindowWrapper";
 
 fn context_window_wrapper<'s>(
     scope: &mut v8::PinScope<'s, '_>,
 ) -> Option<v8::Local<'s, v8::Object>> {
-    scope
-        .get_current_context()
-        .get_slot::<BridgeContextWindowWrapper>()
-        .map(|entry| v8::Local::new(scope, &entry.wrapper))
+    let extras = scope.get_current_context().get_extras_binding_object(scope);
+    crate::util::get_private_object(scope, extras, CONTEXT_WINDOW_WRAPPER_SLOT)
 }
 
 fn set_context_window_wrapper(
     scope: &mut v8::PinScope<'_, '_>,
     wrapper: v8::Local<'_, v8::Object>,
 ) {
-    let _ = scope
-        .get_current_context()
-        .set_slot(Rc::new(BridgeContextWindowWrapper {
-            wrapper: v8::Global::new(scope, wrapper),
-        }));
+    // Store on the Context's GC-traced extras object rather than `ContextAnnex`
+    // so the Window wrapper never creates a strong `v8::Global -> Context` cycle.
+    let extras = scope.get_current_context().get_extras_binding_object(scope);
+    crate::util::set_private_value(scope, extras, CONTEXT_WINDOW_WRAPPER_SLOT, wrapper.into());
 }
 
 fn context_wrapper_cache(

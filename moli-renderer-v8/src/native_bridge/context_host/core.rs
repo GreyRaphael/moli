@@ -214,6 +214,8 @@ impl JsContextHost {
             page_default_context: None,
             v8_finalizers: crate::v8_finalizer::V8FinalizerRegistry::default(),
             bridge: NativeDomBridge::new(bindings),
+            has_foreign_paired_handles: Cell::new(false),
+            foreign_paired_handles: RefCell::new(HashSet::new()),
             dom_agent_state: crate::runtime::RendererDomAgentState::new(
                 backend_node_registry.clone(),
             ),
@@ -1209,6 +1211,33 @@ impl JsContextHost {
 
     pub(crate) fn native_bridge(&self) -> &NativeDomBridge {
         &self.bridge
+    }
+
+    #[inline]
+    pub(crate) fn has_foreign_paired_handles(&self) -> bool {
+        self.has_foreign_paired_handles.get()
+    }
+
+    #[inline]
+    pub(crate) fn is_foreign_paired_handle(&self, handle: DomHandle) -> bool {
+        self.has_foreign_paired_handles.get()
+            && self.foreign_paired_handles.borrow().contains(&handle)
+    }
+
+    pub(crate) fn mark_foreign_paired_handle(&self, handle: DomHandle) {
+        self.foreign_paired_handles.borrow_mut().insert(handle);
+        self.has_foreign_paired_handles.set(true);
+    }
+
+    pub(crate) fn unmark_foreign_paired_handle(&self, handle: DomHandle) {
+        if !self.has_foreign_paired_handles.get() {
+            return;
+        }
+        let mut handles = self.foreign_paired_handles.borrow_mut();
+        handles.remove(&handle);
+        if handles.is_empty() {
+            self.has_foreign_paired_handles.set(false);
+        }
     }
 
     pub(crate) fn character_data_utf16_units(&self, handle: DomHandle) -> Option<Vec<u16>> {

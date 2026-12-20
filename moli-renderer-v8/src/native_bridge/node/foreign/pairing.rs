@@ -44,7 +44,7 @@ fn pair_foreign_node_with_live_handle_inner(
         set_detached_live_delegate(scope, foreign, live_wrapper)?;
     }
     if foreign_node_type_matches_live_node(scope, runtime_ptr, foreign, live_handle) {
-        set_live_wrapper_foreign_wrapper(scope, live_wrapper, foreign)?;
+        set_live_wrapper_foreign_wrapper(scope, runtime_ptr, live_handle, live_wrapper, foreign)?;
         if !attach_live_delegate {
             set_foreign_identity_live_handle(scope, foreign, live_handle);
         }
@@ -140,6 +140,8 @@ fn set_detached_live_delegate(
 
 fn set_live_wrapper_foreign_wrapper(
     scope: &mut v8::PinScope<'_, '_>,
+    runtime_ptr: *mut JsContextHost,
+    live_handle: DomHandle,
     live_wrapper: v8::Local<'_, v8::Object>,
     foreign: v8::Local<'_, v8::Object>,
 ) -> Option<()> {
@@ -149,6 +151,7 @@ fn set_live_wrapper_foreign_wrapper(
         DOM_PARSER_FOREIGN_NODE_SLOT,
         foreign.into(),
     );
+    unsafe { &*runtime_ptr }.mark_foreign_paired_handle(live_handle);
     Some(())
 }
 

@@ -279,10 +279,10 @@ fn detached_sync_children_projection<'s>(
     );
 }
 
-pub(crate) fn detached_native_handle_for_runtime<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
+pub(crate) fn detached_native_handle_for_runtime(
+    scope: &mut v8::PinScope<'_, '_>,
     runtime_ptr: *mut JsContextHost,
-    node: v8::Local<'s, v8::Object>,
+    node: v8::Local<'_, v8::Object>,
 ) -> Option<DomHandle> {
     let value = get_private_value(scope, node, DETACHED_NATIVE_HANDLE_SLOT)?;
     let big = v8::Local::<v8::BigInt>::try_from(value).ok()?;
@@ -1151,6 +1151,7 @@ fn pair_detached_native_handle_with_wrapper(
         return;
     };
     set_private_value(scope, wrapper, DOM_PARSER_FOREIGN_NODE_SLOT, node.into());
+    unsafe { &*runtime_ptr }.mark_foreign_paired_handle(handle);
 }
 
 pub(in crate::native_bridge::document) fn detached_tree_root_object<'s>(

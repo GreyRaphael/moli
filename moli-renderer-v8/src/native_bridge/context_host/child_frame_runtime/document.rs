@@ -152,6 +152,7 @@ impl JsContextHost {
                     undefined.into(),
                 );
             }
+            self.unmark_foreign_paired_handle(current);
         }
     }
 

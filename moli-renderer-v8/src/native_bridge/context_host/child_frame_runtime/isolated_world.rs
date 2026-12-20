@@ -138,6 +138,14 @@ impl JsContextHost {
                 stale.runtime_observable_context_token,
             );
             let stale_context = v8::Local::new(scope, &stale.context);
+            {
+                let scope = &mut v8::ContextScope::new(scope, stale_context);
+                crate::native_bridge::clear_context_wrapper_cache_for_teardown(scope, false);
+                crate::context_bootstrap::clear_indexed_db_runtime_state_for_context_teardown(
+                    scope,
+                );
+            }
+            stale_context.clear_all_slots();
             stale_context.detach_global();
         }
 

@@ -817,6 +817,8 @@ pub(crate) struct JsContextHost {
     page_default_context: Option<v8::Weak<v8::Context>>,
     pub(crate) v8_finalizers: crate::v8_finalizer::V8FinalizerRegistry,
     pub(super) bridge: NativeDomBridge,
+    has_foreign_paired_handles: Cell<bool>,
+    foreign_paired_handles: RefCell<HashSet<DomHandle>>,
     backend_node_registry: SharedRendererBackendNodeRegistry,
     dom_agent_state: crate::runtime::RendererDomAgentState,
     dom_debugger_state: dom_debugger::DomDebuggerState,

@@ -3065,14 +3065,15 @@ impl ScriptVm {
         );
 
         for (index, context_ptr) in context_ptrs.into_iter().enumerate() {
-            self.clear_context_wrapper_cache_for_context_ptr(context_ptr, index == 0);
+            self.clear_context_slots_for_teardown(context_ptr, index == 0, true);
         }
     }
 
-    fn clear_context_wrapper_cache_for_context_ptr(
+    fn clear_context_slots_for_teardown(
         &mut self,
         context_ptr: *const v8::Global<v8::Context>,
         include_shared_default_world: bool,
+        clear_all_annex_slots: bool,
     ) {
         let _ = self
             .renderer_document_isolate
@@ -3080,11 +3081,19 @@ impl ScriptVm {
                 let scope = pin!(v8::HandleScope::new(isolate));
                 let scope = &mut scope.init();
                 let context = unsafe { v8::Local::new(scope, &*context_ptr) };
-                let scope = &mut v8::ContextScope::new(scope, context);
-                crate::native_bridge::clear_context_wrapper_cache_for_teardown(
-                    scope,
-                    include_shared_default_world,
-                );
+                {
+                    let scope = &mut v8::ContextScope::new(scope, context);
+                    crate::native_bridge::clear_context_wrapper_cache_for_teardown(
+                        scope,
+                        include_shared_default_world,
+                    );
+                    crate::context_bootstrap::clear_indexed_db_runtime_state_for_context_teardown(
+                        scope,
+                    );
+                }
+                if clear_all_annex_slots {
+                    context.clear_all_slots();
+                }
                 Ok(())
             });
     }
@@ -3579,6 +3588,16 @@ impl ScriptVm {
                         let scope = pin!(v8::HandleScope::new(isolate));
                         let scope = &mut scope.init();
                         let context = unsafe { v8::Local::new(scope, &*context_ptr) };
+                        {
+                            let scope = &mut v8::ContextScope::new(scope, context);
+                            crate::native_bridge::clear_context_wrapper_cache_for_teardown(
+                                scope, false,
+                            );
+                            crate::context_bootstrap::clear_indexed_db_runtime_state_for_context_teardown(
+                                scope,
+                            );
+                        }
+                        context.clear_all_slots();
                         context.detach_global();
                         Ok(())
                     })?;
@@ -3717,7 +3736,18 @@ impl ScriptVm {
                     let scope = pin!(v8::HandleScope::new(isolate));
                     let scope = &mut scope.init();
                     for context in &stale_prebootstrapped_contexts {
-                        v8::Local::new(scope, &context.context).detach_global();
+                        let local_context = v8::Local::new(scope, &context.context);
+                        {
+                            let scope = &mut v8::ContextScope::new(scope, local_context);
+                            crate::native_bridge::clear_context_wrapper_cache_for_teardown(
+                                scope, false,
+                            );
+                            crate::context_bootstrap::clear_indexed_db_runtime_state_for_context_teardown(
+                                scope,
+                            );
+                        }
+                        local_context.clear_all_slots();
+                        local_context.detach_global();
                     }
                     Ok(())
                 });
@@ -3822,7 +3852,11 @@ impl ScriptVm {
             "retired child Runtime binding context"
         );
         let context_ptr: *const v8::Global<v8::Context> = &context.context as *const _;
-        self.clear_context_wrapper_cache_for_context_ptr(context_ptr, false);
+        // Clear `v8::Global`-bearing caches/tables without dropping non-owning
+        // `ContextAnnex` slots so cross-realm references to retired child
+        // functions stay safe; V8 GC collects the Context and its annex once
+        // unreachable because zero strong `v8::Global` roots remain in slots.
+        self.clear_context_slots_for_teardown(context_ptr, false, false);
         assert!(
             self.page_inspector
                 .destroy_context_registration(context.inspector_context_registration_id),

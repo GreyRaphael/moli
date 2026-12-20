@@ -69,12 +69,19 @@ pub(crate) fn wrapped_handle_value<'s>(
             .native_bridge_mut()
             .wrap_handle(scope, runtime_ptr, handle)?
     };
-    if let Some(foreign) = get_private_object(scope, live, DOM_PARSER_FOREIGN_NODE_SLOT) {
+    let runtime = unsafe { &*runtime_ptr };
+    if !runtime.has_foreign_paired_handles() {
+        return Some(live.into());
+    }
+    if runtime.is_foreign_paired_handle(handle)
+        && let Some(foreign) = get_private_object(scope, live, DOM_PARSER_FOREIGN_NODE_SLOT)
+    {
         return Some(foreign.into());
     }
-    let detached_owner = unsafe { &*runtime_ptr }
+    let detached_owner = runtime
         .dom_host()
         .owner_document_handle(handle)
+        .filter(|owner_document| runtime.is_foreign_paired_handle(*owner_document))
         .and_then(|owner_document| {
             crate::native_bridge::document::paired_detached_native_object_for_handle(
                 scope,

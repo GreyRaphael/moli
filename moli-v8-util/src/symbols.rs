@@ -1,6 +1,19 @@
-use v8::{Local, Object, PinScope, Private, PropertyAttribute, Symbol};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+use v8::{Global, Local, Object, PinScope, Private, PropertyAttribute, Symbol};
 
 use crate::strings::{v8_string, v8str};
+
+#[derive(Default)]
+struct PrivateKeyCache {
+    store: Rc<RefCell<HashMap<Box<str>, Global<Private>>>>,
+}
+
+impl PrivateKeyCache {
+    fn clone_store(&self) -> Rc<RefCell<HashMap<Box<str>, Global<Private>>>> {
+        Rc::clone(&self.store)
+    }
+}
 
 pub fn define_symbol_to_string_tag(
     scope: &mut PinScope<'_, '_>,
@@ -42,11 +55,38 @@ pub fn set_symbol_to_string_tag(
 }
 
 pub fn private_key<'s>(scope: &mut PinScope<'s, '_>, name: &str) -> Option<Local<'s, Private>> {
-    let name = v8_string(scope, name)?;
-    // V8 named API private symbols are isolate-wide, not context-local. They
-    // are still invisible to JavaScript reflection, but native code must treat
-    // the slot name as an isolate-level contract when objects cross contexts.
-    Some(Private::for_api(scope, Some(name)))
+    // V8 named API private symbols are isolate-wide, not context-local. Cache
+    // each resolved `v8::Private` in an Isolate slot so repeated lookups avoid
+    // allocating a `v8::String` and calling `Private::for_api`. Isolate slots
+    // are dropped before `v8::Isolate` disposal and `SnapshotCreator::create_blob`.
+    if let Some(store) = scope
+        .get_slot::<PrivateKeyCache>()
+        .map(PrivateKeyCache::clone_store)
+    {
+        if let Some(existing) = store.borrow().get(name) {
+            return Some(Local::new(scope, existing));
+        }
+        let v8_name = v8_string(scope, name)?;
+        let key = Private::for_api(scope, Some(v8_name));
+        let global = Global::new(scope, key);
+        store.borrow_mut().insert(Box::from(name), global);
+        return Some(key);
+    }
+
+    let v8_name = v8_string(scope, name)?;
+    let key = Private::for_api(scope, Some(v8_name));
+    let cache = PrivateKeyCache::default();
+    let global = Global::new(scope, key);
+    cache.store.borrow_mut().insert(Box::from(name), global);
+    scope.set_slot(cache);
+    Some(key)
+}
+
+#[cfg(test)]
+pub(crate) fn cached_private_key_count(isolate: &v8::Isolate) -> usize {
+    isolate
+        .get_slot::<PrivateKeyCache>()
+        .map_or(0, |cache| cache.store.borrow().len())
 }
 
 pub fn set_private_value(
@@ -63,7 +103,7 @@ pub fn set_private_value(
 
 pub fn get_private_value<'s>(
     scope: &mut PinScope<'s, '_>,
-    object: Local<'s, Object>,
+    object: Local<'_, Object>,
     slot: &str,
 ) -> Option<Local<'s, v8::Value>> {
     let key = private_key(scope, slot)?;
@@ -77,7 +117,7 @@ pub fn get_private_value<'s>(
 
 pub fn get_private_object<'s>(
     scope: &mut PinScope<'s, '_>,
-    object: Local<'s, Object>,
+    object: Local<'_, Object>,
     slot: &str,
 ) -> Option<Local<'s, Object>> {
     get_private_value(scope, object, slot).and_then(|value| Local::<Object>::try_from(value).ok())

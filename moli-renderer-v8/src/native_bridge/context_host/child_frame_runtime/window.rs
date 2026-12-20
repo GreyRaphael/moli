@@ -917,7 +917,9 @@ impl JsContextHost {
     ) -> Option<v8::Local<'s, v8::Object>> {
         let shell = self.child_window_proxy_records.shell(scope, handle)?;
         if let Some(context) = self.child_window_proxy_records.take_facade_context(handle) {
-            v8::Local::new(scope, &context).detach_global();
+            let local_context = v8::Local::new(scope, &context);
+            local_context.clear_all_slots();
+            local_context.detach_global();
         }
         Some(shell)
     }

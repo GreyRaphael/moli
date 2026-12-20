@@ -588,6 +588,32 @@ impl IndexedDbRuntimeStateTable {
     fn task(&self, id: IndexedDbTaskId) -> Option<&IndexedDbTaskState> {
         self.tasks.get(&id)
     }
+
+    fn clear_all(&mut self) {
+        self.wrappers.clear();
+        self.tasks.clear();
+        self.databases_settle_tasks.clear();
+        self.request_dispatch_tasks.clear();
+        self.open_tasks.clear();
+        self.blocked_tasks.clear();
+        self.transaction_tasks.clear();
+        self.requests.clear();
+        self.transactions.clear();
+        self.databases.clear();
+        self.cursors.clear();
+        self.object_stores.clear();
+        self.indexes.clear();
+        self.key_ranges.clear();
+    }
+}
+
+pub(crate) fn clear_indexed_db_runtime_state_for_context_teardown(
+    scope: &mut v8::PinScope<'_, '_>,
+) {
+    let context = scope.get_current_context();
+    if let Some(table) = context.remove_slot::<RefCell<IndexedDbRuntimeStateTable>>() {
+        table.borrow_mut().clear_all();
+    }
 }
 
 pub(super) fn ensure_indexed_db_runtime_state_table(

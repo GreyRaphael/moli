@@ -143,4 +143,79 @@ mod tests {
         assert!(object_own_property_as_object(scope, object, "child").is_some());
         assert!(object_own_property_as_array(scope, object, "items").is_some());
     }
+
+    #[test]
+    fn private_key_caches_per_isolate_and_shares_across_contexts() {
+        use super::{get_private_value, private_key, set_private_value};
+        use crate::symbols::cached_private_key_count;
+
+        ensure_v8();
+        for _ in 0..2 {
+            let mut isolate = v8::Isolate::new(v8::CreateParams::default());
+            {
+                let scope = pin!(v8::HandleScope::new(&mut isolate));
+                let scope = &mut scope.init();
+                let ctx_a = v8::Context::new(scope, Default::default());
+                let ctx_b = v8::Context::new(scope, Default::default());
+
+                let obj = {
+                    let scope = &mut v8::ContextScope::new(scope, ctx_a);
+                    let first = private_key(scope, "__moliCachedSlot").unwrap();
+                    let second = private_key(scope, "__moliCachedSlot").unwrap();
+                    assert_eq!(first, second);
+                    assert_eq!(cached_private_key_count(scope), 1);
+
+                    let obj = v8::Object::new(scope);
+                    let num = v8::Number::new(scope, 42.0);
+                    set_private_value(scope, obj, "__moliCachedSlot", num.into());
+                    assert_eq!(cached_private_key_count(scope), 1);
+                    v8::Global::new(scope, obj)
+                };
+
+                {
+                    let scope = &mut v8::ContextScope::new(scope, ctx_b);
+                    let local_obj = v8::Local::new(scope, &obj);
+                    let value = get_private_value(scope, local_obj, "__moliCachedSlot")
+                        .and_then(|v| v.number_value(scope));
+                    assert_eq!(value, Some(42.0));
+                    assert_eq!(cached_private_key_count(scope), 1);
+
+                    let other = private_key(scope, "__moliOtherSlot").unwrap();
+                    assert_ne!(other, private_key(scope, "__moliCachedSlot").unwrap());
+                    assert_eq!(cached_private_key_count(scope), 2);
+                }
+            }
+            // Isolate drop must cleanly release cached v8::Global<v8::Private> handles.
+            drop(isolate);
+        }
+    }
+
+    #[test]
+    fn private_key_cache_cleans_up_before_snapshot_creator_blob() {
+        use super::{get_private_value, set_private_value};
+
+        ensure_v8();
+        let mut creator = v8::Isolate::snapshot_creator(None, None);
+        {
+            let scope = pin!(v8::HandleScope::new(&mut creator));
+            let scope = &mut scope.init();
+            let context = v8::Context::new(scope, Default::default());
+            {
+                let scope = &mut v8::ContextScope::new(scope, context);
+                let obj = v8::Object::new(scope);
+                let val = v8::Number::new(scope, 7.0);
+                set_private_value(scope, obj, "__moliSnapshotSlot", val.into());
+                assert_eq!(
+                    get_private_value(scope, obj, "__moliSnapshotSlot")
+                        .and_then(|v| v.number_value(scope)),
+                    Some(7.0)
+                );
+            }
+            scope.set_default_context(context);
+        }
+        let blob = creator
+            .create_blob(v8::FunctionCodeHandling::Clear)
+            .expect("snapshot creator should create blob with cached private keys");
+        assert!(!blob.is_empty());
+    }
 }

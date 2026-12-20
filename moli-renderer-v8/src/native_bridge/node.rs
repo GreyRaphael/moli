@@ -1267,9 +1267,9 @@ pub(crate) fn object_is_node_wrapper_or_detached<'s>(
         || receiver_has_detached_state(scope, object)
 }
 
-pub(crate) fn node_runtime_and_handle_from_object_or_detached<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    object: v8::Local<'s, v8::Object>,
+pub(crate) fn node_runtime_and_handle_from_object_or_detached(
+    scope: &mut v8::PinScope<'_, '_>,
+    object: v8::Local<'_, v8::Object>,
 ) -> std::result::Result<(*mut JsContextHost, DomHandle), String> {
     if let Ok(node) = node_runtime_and_handle_from_object(scope, object) {
         return Ok(node);
@@ -1305,18 +1305,7 @@ pub(super) fn node_runtime_and_handle_from_args_or_detached(
     scope: &mut v8::PinScope<'_, '_>,
     args: &v8::FunctionCallbackArguments<'_>,
 ) -> std::result::Result<(*mut JsContextHost, DomHandle), String> {
-    let this = v8::Global::new(scope, args.this());
-    let this = v8::Local::new(scope, this);
-    if let Some(runtime_ptr) = context_host_ptr_from_global_bridge(scope)
-        && let Some(handle) =
-            super::document::detached_native_handle_for_runtime(scope, runtime_ptr, this)
-    {
-        return Ok((runtime_ptr, handle));
-    }
-    if let Ok(node) = node_runtime_and_handle_from_object(scope, this) {
-        return Ok(node);
-    }
-    node_runtime_and_handle_from_object_or_detached(scope, this)
+    node_runtime_and_handle_from_object_or_detached(scope, args.this())
 }
 
 pub(super) fn node_owner_document_relevant_context<'s>(
