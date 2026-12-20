@@ -1762,6 +1762,11 @@ impl JsContextHost {
             )
     }
 
+    pub(crate) fn style_invalidation_epoch_for_document(&self, document: DomHandle) -> (u64, u64) {
+        self.style_engine
+            .document_style_invalidation_epoch(document)
+    }
+
     pub(crate) fn computed_pseudo_style_snapshot_from_current_observation(
         &self,
         handle: DomHandle,

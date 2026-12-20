@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 
 use dom::ElementState as StyloElementState;
 use style::{
@@ -976,43 +976,30 @@ pub(super) fn pre_resolve_layout_tree_styles(
                     let root_parent_required_gen = validator.required_generation_above(host, root);
 
                     let mut pre_resolved = HashSet::new();
-                    let mut queue = VecDeque::new();
-                    queue.push_back((
-                        root,
-                        root_expected_parent,
-                        root_depth,
-                        root_parent_required_gen,
-                        false,
-                    ));
-
                     let mut resolved_count = 0_u64;
                     let mut shared_hits = 0_u64;
                     let mut skipped_count = 0_u64;
 
-                    while let Some((
-                        handle,
-                        expected_parent,
-                        dom_depth,
-                        parent_required_gen,
-                        parent_restyled,
-                    )) = queue.pop_front()
-                    {
+                    let mut resolve_element = |handle: DomHandle,
+                                               expected_parent: Option<DomHandle>,
+                                               dom_depth: usize,
+                                               parent_required_gen: u64,
+                                               parent_restyled: bool|
+                     -> Option<(u64, bool)> {
                         if host.owner_document_handle(handle) != Some(document) {
-                            continue;
+                            return None;
                         }
-                        let Some(element) = dom_adapter.element(host, handle) else {
-                            continue;
-                        };
+                        let element = dom_adapter.element(host, handle)?;
                         let actual_parent = element
                             .traversal_parent()
                             .map(|parent| DomHandle::new(parent.as_node().debug_id()));
                         if actual_parent != expected_parent {
-                            continue;
+                            return None;
                         }
                         if host.assigned_slot_for_node(handle).is_some()
                             || host.is_html_element_named(handle, "slot")
                         {
-                            continue;
+                            return None;
                         }
 
                         let required_gen = validator.stamp_node(handle, parent_required_gen);
@@ -1088,26 +1075,64 @@ pub(super) fn pre_resolve_layout_tree_styles(
 
                         pre_resolved.insert(handle);
 
-                        if !display_none
+                        let should_traverse_children = !display_none
                             && host.shadow_root_handle(handle).is_none()
                             && host.get_attribute(handle, "hidden").is_none()
                             && !(scripting_enabled
-                                && host.is_html_element_named(handle, "noscript"))
-                        {
-                            let mut child = host.first_child(handle);
-                            while let Some(current) = child {
-                                if host.node(current).is_some_and(Node::is_element) {
-                                    queue.push_back((
-                                        current,
-                                        Some(handle),
-                                        dom_depth + 1,
-                                        required_gen,
-                                        child_parent_restyled,
-                                    ));
-                                }
-                                child = host.next_sibling(current);
+                                && host.is_html_element_named(handle, "noscript"));
+                        should_traverse_children.then_some((required_gen, child_parent_restyled))
+                    };
+
+                    // Sibling-batch DFS traversal:
+                    // 1. All direct element children of a parent are resolved consecutively
+                    //    at the same `dom_depth`, keeping `StyleBloom` on `parent` (O(1) hits)
+                    //    and preserving `StyleSharingCache` across siblings (which clears on
+                    //    `dom_depth` changes).
+                    // 2. Non-leaf children are then descended in left-to-right DFS order so
+                    //    `StyleBloom` maintains a single ancestor chain (at most one push/pop
+                    //    per non-leaf element instead of BFS cross-branch thrashing).
+                    let mut dfs_stack: Vec<(DomHandle, usize, u64, bool)> = Vec::new();
+                    if let Some((root_required_gen, root_restyled)) = resolve_element(
+                        root,
+                        root_expected_parent,
+                        root_depth,
+                        root_parent_required_gen,
+                        false,
+                    ) && has_element_child(host, root)
+                    {
+                        dfs_stack.push((root, root_depth + 1, root_required_gen, root_restyled));
+                    }
+
+                    while let Some((
+                        parent_handle,
+                        child_depth,
+                        parent_required_gen,
+                        parent_restyled,
+                    )) = dfs_stack.pop()
+                    {
+                        let subtrees_start = dfs_stack.len();
+                        let mut child = host.first_child(parent_handle);
+                        while let Some(current) = child {
+                            if host.node(current).is_some_and(Node::is_element)
+                                && let Some((required_gen, child_restyled)) = resolve_element(
+                                    current,
+                                    Some(parent_handle),
+                                    child_depth,
+                                    parent_required_gen,
+                                    parent_restyled,
+                                )
+                                && has_element_child(host, current)
+                            {
+                                dfs_stack.push((
+                                    current,
+                                    child_depth + 1,
+                                    required_gen,
+                                    child_restyled,
+                                ));
                             }
+                            child = host.next_sibling(current);
                         }
+                        dfs_stack[subtrees_start..].reverse();
                     }
 
                     std::mem::swap(
@@ -1145,6 +1170,17 @@ pub(super) fn pre_resolve_layout_tree_styles(
     }
 
     pre_resolved
+}
+
+fn has_element_child(host: &DomHost, handle: DomHandle) -> bool {
+    let mut child = host.first_child(handle);
+    while let Some(current) = child {
+        if host.node(current).is_some_and(Node::is_element) {
+            return true;
+        }
+        child = host.next_sibling(current);
+    }
+    false
 }
 
 pub(super) fn cached_element_computed_values(

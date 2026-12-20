@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
     rc::Weak,
     sync::Arc,
@@ -804,6 +804,18 @@ pub(super) struct DocumentRuntime {
         Option<PendingDocumentWriteStylesheetBlockedScript>,
     pending_document_write_stylesheet_parser_pause:
         Option<PendingDocumentWriteStylesheetParserPause>,
+    scroll_anchor_removal_batch: Cell<Option<ScrollAnchorRemovalBatch>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::document_runtime) struct ScrollAnchorRemovalBatch {
+    pub(in crate::document_runtime) document: DomHandle,
+    pub(in crate::document_runtime) expected_dom_version: u64,
+    pub(in crate::document_runtime) expected_scroll_y: f64,
+    pub(in crate::document_runtime) style_epoch: (u64, u64),
+    pub(in crate::document_runtime) removed_above_in_flow_height: f64,
+    pub(in crate::document_runtime) removed_in_flow_doc_band: Option<(f64, f64)>,
+    pub(in crate::document_runtime) had_below_viewport_in_flow_removal: bool,
 }
 
 #[derive(Clone, Debug)]

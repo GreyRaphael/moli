@@ -25,17 +25,8 @@ impl DocumentRuntime {
         trace_hot_selector_api("querySelector", root, selector);
         match root {
             Some(root) => {
-                if self.dom_host.node(root).is_some_and(Node::is_document) {
-                    let handles = self.selector_engine.query_selector_all_in_host(
-                        &self.dom_host,
-                        root,
-                        selector,
-                    )?;
-                    Ok(handles.into_iter().next())
-                } else {
-                    self.selector_engine
-                        .query_selector_in_host(&self.dom_host, root, selector)
-                }
+                self.selector_engine
+                    .query_selector_in_host(&self.dom_host, root, selector)
             }
             None => self
                 .selector_engine

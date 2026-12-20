@@ -30,9 +30,10 @@ pub(crate) use mock::{
     compute_mock_intersection_scrollport_client_rect,
 };
 pub(crate) use provider::{
-    observable_bounding_client_rect, observable_bounding_client_rects, observable_caret_position,
-    observable_client_rects, observable_element_metrics, observable_event_offset,
-    observable_geometry_batch, observable_hit_test_all, observable_scroll_adjusted_client_rect,
+    cached_scroll_adjusted_client_rect_with_scroll, observable_bounding_client_rect,
+    observable_bounding_client_rects, observable_caret_position, observable_client_rects,
+    observable_element_metrics, observable_event_offset, observable_geometry_batch,
+    observable_hit_test_all, observable_scroll_adjusted_client_rect,
     observable_sources_with_fragments, observable_used_grid_tracks,
     try_append_only_target_geometry,
 };

@@ -338,6 +338,14 @@ impl MoliStyleEngine {
             );
     }
 
+    pub(crate) fn document_style_invalidation_epoch(&self, document: DomHandle) -> (u64, u64) {
+        let world = self.world_for_document(document);
+        (
+            world.document_state.retained_style_system_generation(),
+            world.document_state.lazy_invalidation_roots.generation(),
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn source_set_generation_for_document_for_test(&self, document: DomHandle) -> u64 {
         self.world_for_document(document)

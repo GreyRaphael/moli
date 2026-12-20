@@ -146,7 +146,6 @@ impl StyleDocumentState {
             .set(self.computed_cache_generation().saturating_add(1));
     }
 
-    #[cfg(test)]
     pub(super) fn retained_style_system_generation(&self) -> u64 {
         self.retained_style_system_generation.get()
     }

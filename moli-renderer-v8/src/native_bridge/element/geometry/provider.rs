@@ -189,6 +189,36 @@ pub(crate) fn observable_scroll_adjusted_client_rect(
     }
 }
 
+/// Samples one element's bounding client rect plus the snapshot's vertical
+/// scroll offset from the retained frozen layout tree without triggering a new
+/// layout pass. Returns `None` if real layout is disabled, fresh reads are
+/// forced for tests, no snapshot exists for `document`, or the snapshot's
+/// viewport no longer matches `document`.
+pub(crate) fn cached_scroll_adjusted_client_rect_with_scroll(
+    runtime: &JsContextHost,
+    document: DomHandle,
+    source: DomHandle,
+) -> Option<(ClientRect, f64)> {
+    if !runtime.layout_policy().uses_real_layout()
+        || !runtime.can_answer_layout_from_snapshot(document)
+    {
+        return None;
+    }
+    let expected_viewport = runtime.layout_viewport_for_document(document);
+    runtime.with_latest_layout_tree_for_document(document, |tree| {
+        if tree.viewport != expected_viewport {
+            return None;
+        }
+        let rect = tree
+            .client_rects_for_source(source)
+            .into_iter()
+            .map(client_rect_from_quad)
+            .reduce(union_client_rect)
+            .unwrap_or_else(zero_client_rect);
+        Some((rect, f64::from(tree.viewport_scroll.y)))
+    })?
+}
+
 pub(crate) fn observable_event_offset(
     runtime: &JsContextHost,
     source: DomHandle,

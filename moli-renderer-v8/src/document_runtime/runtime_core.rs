@@ -126,6 +126,7 @@ impl DocumentRuntime {
             pending_document_write_external_script_load: None,
             pending_document_write_stylesheet_blocked_script: None,
             pending_document_write_stylesheet_parser_pause: None,
+            scroll_anchor_removal_batch: Cell::new(None),
         }
     }
 
@@ -249,6 +250,7 @@ impl DocumentRuntime {
             pending_document_write_external_script_load: _,
             pending_document_write_stylesheet_blocked_script: _,
             pending_document_write_stylesheet_parser_pause: _,
+            scroll_anchor_removal_batch: _,
         } = self;
         dom_host.into_dom_host()
     }
