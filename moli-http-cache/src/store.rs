@@ -1,7 +1,8 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufReader},
+    io::{self, BufReader, BufWriter},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[cfg(test)]
@@ -11,15 +12,17 @@ use anyhow::{Context, Result, anyhow};
 use url::Url;
 
 use crate::{
-    eviction::prune_cache_to_max_bytes,
+    eviction::CacheIndex,
     metadata::{
         HttpCacheEntryMetadata, META_FILE, ReadMetadataError, read_metadata_file,
-        touch_metadata_last_used_if_body_matches, write_metadata_file,
+        touch_metadata_last_used_if_body_matches_returning_size, write_metadata_file,
     },
     path_safety::{safe_body_file_name, safe_entry_key},
     time::{stable_cache_hash, unique_suffix, unix_now_ms},
-    writer::HttpCacheBodyWriter,
+    writer::{BODY_WRITER_BUFFER_BYTES, HttpCacheBodyWriter},
 };
+
+const DEFAULT_TOUCH_THROTTLE_MS: u64 = 60_000;
 
 /// A completed cache entry loaded from disk.
 #[cfg(test)]
@@ -94,22 +97,49 @@ impl HttpCachedEntryReader {
 pub struct HttpCacheStore {
     root: PathBuf,
     max_bytes: Option<u64>,
+    touch_throttle_ms: u64,
+    index: Arc<CacheIndex>,
 }
 
 impl HttpCacheStore {
     /// Creates a store rooted at `root`.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self {
-            root: root.into(),
-            max_bytes: None,
-        }
+        Self::with_max_bytes(root, None)
     }
 
     /// Creates a store with a maximum on-disk size.
     pub fn with_max_bytes(root: impl Into<PathBuf>, max_bytes: Option<u64>) -> Self {
+        let root = root.into();
+        let index = CacheIndex::for_root(&root);
         Self {
-            root: root.into(),
+            root,
             max_bytes,
+            touch_throttle_ms: DEFAULT_TOUCH_THROTTLE_MS,
+            index,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_touch_throttle_ms(mut self, touch_throttle_ms: u64) -> Self {
+        self.touch_throttle_ms = touch_throttle_ms;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disk_scan_count_for_testing(&self) -> usize {
+        self.index.disk_scan_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_total_bytes_for_testing(&self) -> Option<u64> {
+        self.index.tracked_total_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trim_to_max_bytes_with_hook(&self, on_scan_started: impl FnOnce()) {
+        if let Some(max_bytes) = self.max_bytes {
+            self.index
+                .reconcile_and_prune_with_hook(&self.root, max_bytes, on_scan_started);
         }
     }
 
@@ -132,6 +162,7 @@ impl HttpCacheStore {
             Ok(body) => BufReader::new(body),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let _ = fs::remove_file(body_path.with_file_name(META_FILE));
+                self.index.record_mark_unreadable(&entry_dir_name(key));
                 return Ok(None);
             }
             Err(_) => return Ok(None),
@@ -157,12 +188,14 @@ impl HttpCacheStore {
             Err(ReadMetadataError::Missing) => return Ok(None),
             Err(ReadMetadataError::Invalid) => {
                 let _ = fs::remove_file(&meta_path);
+                self.index.record_mark_unreadable(&entry_dir_name(key));
                 return Ok(None);
             }
             Err(ReadMetadataError::Io) => return Ok(None),
         };
         if !safe_body_file_name(&metadata.body_file) {
             let _ = fs::remove_file(&meta_path);
+            self.index.record_mark_unreadable(&entry_dir_name(key));
             return Ok(None);
         }
 
@@ -171,11 +204,58 @@ impl HttpCacheStore {
     }
 
     /// Best-effort touch for an entry after the caller has accepted a cache hit.
+    ///
+    /// In-memory LRU ordering is always refreshed immediately while disk
+    /// `meta.json` rewrites are throttled so repeated reads do not churn disk.
     pub fn touch_loaded_entry(&self, key: &str, metadata: &HttpCacheEntryMetadata) -> Result<()> {
+        self.touch_loaded_entry_at_unix_ms(key, metadata, unix_now_ms())
+    }
+
+    pub(crate) fn touch_loaded_entry_at_unix_ms(
+        &self,
+        key: &str,
+        metadata: &HttpCacheEntryMetadata,
+        now_unix_ms: u64,
+    ) -> Result<()> {
         let Some(entry_dir) = self.try_entry_dir(key) else {
             return Ok(());
         };
-        touch_metadata_last_used_if_body_matches(&entry_dir, &metadata.body_file, unix_now_ms())
+        let entry_key = entry_dir_name(key);
+        let plan = self.index.begin_touch(
+            &entry_key,
+            &metadata.body_file,
+            metadata.last_used_at_unix_ms,
+            now_unix_ms,
+            self.touch_throttle_ms,
+        );
+        if !plan.should_persist {
+            return Ok(());
+        }
+        match touch_metadata_last_used_if_body_matches_returning_size(
+            &entry_dir,
+            &metadata.body_file,
+            now_unix_ms,
+        ) {
+            Ok(Some(meta_bytes)) => {
+                self.index.finish_touch_persist(
+                    &entry_key,
+                    &metadata.body_file,
+                    now_unix_ms,
+                    meta_bytes,
+                );
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(error) => {
+                self.index.rollback_touch_persist(
+                    &entry_key,
+                    &metadata.body_file,
+                    now_unix_ms,
+                    plan.previous_persisted_unix_ms,
+                );
+                Err(error)
+            }
+        }
     }
 
     /// Replaces metadata for a loaded entry only if it still points at the same body file.
@@ -207,7 +287,14 @@ impl HttpCacheStore {
         if current.body_file != metadata.body_file {
             return Ok(());
         }
-        write_metadata_file(&entry_dir, metadata)
+        let meta_bytes = write_metadata_file(&entry_dir, metadata)?;
+        self.index.record_refresh_metadata(
+            &entry_dir_name(key),
+            &metadata.body_file,
+            metadata.last_used_at_unix_ms,
+            meta_bytes,
+        );
+        Ok(())
     }
 
     /// Removes one cache entry directory if `key` maps to a valid cache path.
@@ -216,8 +303,14 @@ impl HttpCacheStore {
             return Ok(());
         };
         match fs::remove_dir_all(&entry_dir) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Ok(()) => {
+                self.index.record_remove(&entry_dir_name(key));
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.index.record_remove(&entry_dir_name(key));
+                Ok(())
+            }
             Err(error) => Err(error).with_context(|| {
                 anyhow!(
                     "failed to remove HTTP cache entry directory `{}`",
@@ -231,7 +324,10 @@ impl HttpCacheStore {
     pub fn clear(&self) -> Result<()> {
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.index.record_clear();
+                return Ok(());
+            }
             Err(error) => {
                 return Err(error).with_context(|| {
                     anyhow!(
@@ -266,6 +362,7 @@ impl HttpCacheStore {
                 }
             }
         }
+        self.index.record_clear();
         Ok(())
     }
 
@@ -337,8 +434,7 @@ impl HttpCacheStore {
     /// Best-effort trim of existing entries to the configured cache size.
     pub fn trim_to_max_bytes(&self) {
         if let Some(max_bytes) = self.max_bytes {
-            let no_protected_entry = self.root.join(".no-protected-entry");
-            prune_cache_to_max_bytes(&self.root, max_bytes, &no_protected_entry);
+            self.index.reconcile_and_prune(&self.root, max_bytes);
         }
     }
 
@@ -367,21 +463,28 @@ impl HttpCacheStore {
                     body_path.display()
                 )
             })?;
+        let buffer_capacity = self
+            .max_bytes
+            .map_or(BODY_WRITER_BUFFER_BYTES, |max_bytes| {
+                max_bytes.min(BODY_WRITER_BUFFER_BYTES as u64) as usize
+            });
 
         Ok(HttpCacheBodyWriter {
             entry_dir,
+            entry_key: entry_dir_name(key),
             root: self.root.clone(),
             body_path,
             body_name,
-            file: Some(file),
+            file: Some(BufWriter::with_capacity(buffer_capacity, file)),
             max_bytes: self.max_bytes,
             body_bytes_written: 0,
             finished: false,
+            index: Arc::clone(&self.index),
         })
     }
 
     pub(crate) fn entry_dir(&self, key: &str) -> PathBuf {
-        self.root.join(format!("{key}.entry"))
+        self.root.join(entry_dir_name(key))
     }
 
     fn try_entry_dir(&self, key: &str) -> Option<PathBuf> {
@@ -449,6 +552,10 @@ impl HttpCacheStore {
             entry_size_bytes: directory_size(entry_dir),
         }))
     }
+}
+
+fn entry_dir_name(key: &str) -> String {
+    format!("{key}.entry")
 }
 
 fn is_cache_entry_directory(entry: &fs::DirEntry) -> Result<bool> {

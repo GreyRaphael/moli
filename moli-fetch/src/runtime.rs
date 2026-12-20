@@ -5,12 +5,13 @@ use std::{
     collections::BTreeSet,
     ffi::c_long,
     fmt,
-    io::Read,
+    fs::File,
+    io::{BufReader, Read},
     marker::PhantomData,
     num::{NonZeroU32, NonZeroUsize},
     rc::Rc,
     sync::{
-        Arc, Once,
+        Arc, Once, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -2974,6 +2975,146 @@ fn drain_cached_utf8_chunks(
     }
 }
 
+const MIN_CACHED_BODY_STREAM_WORKERS: usize = 2;
+const MAX_CACHED_BODY_STREAM_WORKERS: usize = 4;
+
+enum CachedBodyReader {
+    File(BufReader<File>),
+    #[cfg(test)]
+    Boxed(Box<dyn Read + Send>),
+}
+
+impl Read for CachedBodyReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::File(reader) => reader.read(buf),
+            #[cfg(test)]
+            Self::Boxed(reader) => reader.read(buf),
+        }
+    }
+}
+
+struct CachedBodyStreamJob {
+    body: CachedBodyReader,
+    body_tx: mpsc::UnboundedSender<Vec<u8>>,
+    completion_tx: oneshot::Sender<Result<()>>,
+}
+
+enum CachedBodyStreamCommand {
+    Stream(CachedBodyStreamJob),
+    Shutdown,
+}
+
+/// Bounded worker pool for streaming cached raw response bodies from disk.
+///
+/// Using a small fixed worker set keeps disk reads off `lm-fetch-semantics`
+/// without spawning an unbounded OS thread per cache hit. Because `body_tx`
+/// is unbounded and `completion_tx` is a oneshot, workers never block waiting
+/// on consumers and cannot deadlock under concurrent cache-hit bursts.
+struct CachedBodyStreamPool {
+    command_tx: Sender<CachedBodyStreamCommand>,
+    worker_handles: Vec<thread::JoinHandle<()>>,
+}
+
+impl CachedBodyStreamPool {
+    fn shared() -> Option<&'static Self> {
+        static SHARED_POOL: OnceLock<Option<CachedBodyStreamPool>> = OnceLock::new();
+        SHARED_POOL
+            .get_or_init(|| {
+                let worker_count = thread::available_parallelism()
+                    .map(NonZeroUsize::get)
+                    .unwrap_or(MIN_CACHED_BODY_STREAM_WORKERS)
+                    .clamp(
+                        MIN_CACHED_BODY_STREAM_WORKERS,
+                        MAX_CACHED_BODY_STREAM_WORKERS,
+                    );
+                Self::start(worker_count).ok()
+            })
+            .as_ref()
+    }
+
+    fn start(worker_count: usize) -> std::io::Result<Self> {
+        let worker_count = worker_count.max(1);
+        let (command_tx, command_rx) = crossbeam_channel::unbounded();
+        let mut worker_handles = Vec::with_capacity(worker_count);
+        for worker_index in 0..worker_count {
+            let worker_rx = command_rx.clone();
+            let thread_name = format!("lm-fetch-cache-{}", worker_index + 1);
+            match thread::Builder::new()
+                .name(thread_name)
+                .spawn(move || run_cached_body_stream_worker(worker_rx))
+            {
+                Ok(handle) => worker_handles.push(handle),
+                Err(error) if worker_handles.is_empty() => return Err(error),
+                Err(error) => {
+                    tracing::debug!(
+                        worker_index,
+                        "failed to spawn additional cached body stream worker: {error}"
+                    );
+                    break;
+                }
+            }
+        }
+        Ok(Self {
+            command_tx,
+            worker_handles,
+        })
+    }
+
+    fn submit(&self, job: CachedBodyStreamJob) -> std::result::Result<(), CachedBodyStreamJob> {
+        self.command_tx
+            .send(CachedBodyStreamCommand::Stream(job))
+            .map_err(|error| match error.into_inner() {
+                CachedBodyStreamCommand::Stream(job) => job,
+                CachedBodyStreamCommand::Shutdown => {
+                    unreachable!("submit never sends shutdown")
+                }
+            })
+    }
+}
+
+impl Drop for CachedBodyStreamPool {
+    fn drop(&mut self) {
+        for _ in 0..self.worker_handles.len() {
+            let _ = self.command_tx.send(CachedBodyStreamCommand::Shutdown);
+        }
+        for handle in self.worker_handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_cached_body_stream_worker(command_rx: Receiver<CachedBodyStreamCommand>) {
+    while let Ok(command) = command_rx.recv() {
+        match command {
+            CachedBodyStreamCommand::Stream(job) => execute_cached_body_stream_job(job),
+            CachedBodyStreamCommand::Shutdown => return,
+        }
+    }
+}
+
+fn execute_cached_body_stream_job(job: CachedBodyStreamJob) {
+    let CachedBodyStreamJob {
+        mut body,
+        body_tx,
+        completion_tx,
+    } = job;
+    let completion = send_cached_raw_body_chunks(&mut body, &body_tx);
+    drop(body_tx);
+    let _ = completion_tx.send(completion);
+}
+
+fn dispatch_cached_body_stream_job(job: CachedBodyStreamJob) {
+    match CachedBodyStreamPool::shared() {
+        Some(pool) => {
+            if let Err(job) = pool.submit(job) {
+                execute_cached_body_stream_job(job);
+            }
+        }
+        None => execute_cached_body_stream_job(job),
+    }
+}
+
 fn complete_cached_streaming_raw_job(
     job: StreamingRawRuntimeJob,
     cached: CachedStreamingResponseLookup,
@@ -2986,7 +3127,7 @@ fn complete_cached_streaming_raw_job(
         final_url,
         status,
         headers,
-        mut body,
+        body,
         ..
     } = cached;
     let final_url = match Url::parse(&final_url) {
@@ -3020,12 +3161,13 @@ fn complete_cached_streaming_raw_job(
     }
 
     if let Some(body_tx) = job.body_tx {
-        let completion_tx = job.completion_tx;
         // Keep cached raw-stream hits reader-backed past the cache boundary
-        // instead of rebuilding a full RawResponse body in memory.
-        thread::spawn(move || {
-            let completion = send_cached_raw_body_chunks(&mut body, &body_tx);
-            let _ = completion_tx.send(completion);
+        // instead of rebuilding a full RawResponse body in memory, using a
+        // bounded worker pool rather than spawning an OS thread per hit.
+        dispatch_cached_body_stream_job(CachedBodyStreamJob {
+            body: CachedBodyReader::File(body),
+            body_tx,
+            completion_tx: job.completion_tx,
         });
     } else {
         let _ = job.completion_tx.send(Ok(()));
@@ -3038,6 +3180,9 @@ fn send_cached_raw_body_chunks(
 ) -> Result<()> {
     let mut buffer = [0u8; 16 * 1024];
     loop {
+        if body_tx.is_closed() {
+            return Ok(());
+        }
         let read = body
             .read(&mut buffer)
             .context("failed to read cached raw streaming response body")?;
@@ -4265,6 +4410,299 @@ mod tests {
             joined.push_str(&chunk);
         }
         assert_eq!(joined, "a\u{20ac}b");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_body_stream_pool_reuses_bounded_workers_across_burst() -> Result<()> {
+        use std::collections::HashSet;
+
+        struct ThreadRecordingReader {
+            payload: Vec<u8>,
+            offset: usize,
+            threads: Arc<Mutex<HashSet<thread::ThreadId>>>,
+        }
+
+        impl Read for ThreadRecordingReader {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                self.threads.lock().insert(thread::current().id());
+                if self.offset >= self.payload.len() {
+                    return Ok(0);
+                }
+                let remaining = self.payload.len() - self.offset;
+                let count = remaining.min(out.len()).min(4_096);
+                out[..count].copy_from_slice(&self.payload[self.offset..self.offset + count]);
+                self.offset += count;
+                Ok(count)
+            }
+        }
+
+        let pool = CachedBodyStreamPool::start(2)?;
+        let threads = Arc::new(Mutex::new(HashSet::new()));
+        let mut streams = Vec::new();
+
+        for job_idx in 0..24u8 {
+            let expected = vec![job_idx.wrapping_add(1); 20_000];
+            let (body_tx, body_rx) = mpsc::unbounded_channel();
+            let (completion_tx, completion_rx) = oneshot::channel();
+            let reader = ThreadRecordingReader {
+                payload: expected.clone(),
+                offset: 0,
+                threads: Arc::clone(&threads),
+            };
+            pool.submit(CachedBodyStreamJob {
+                body: CachedBodyReader::Boxed(Box::new(reader)),
+                body_tx,
+                completion_tx,
+            })
+            .map_err(|_| anyhow!("bounded pool should accept burst job"))?;
+            streams.push((expected, body_rx, completion_rx));
+        }
+
+        for (expected, mut body_rx, completion_rx) in streams {
+            let mut received = Vec::new();
+            while let Some(chunk) = body_rx.recv().await {
+                received.extend_from_slice(&chunk);
+            }
+            completion_rx.await??;
+            assert_eq!(received, expected);
+        }
+
+        let worker_threads = threads.lock().len();
+        assert!(
+            (1..=2).contains(&worker_threads),
+            "24 cached hits must reuse at most 2 bounded workers, saw {worker_threads}"
+        );
+        drop(pool);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_body_stream_pool_stops_reading_early_when_receiver_is_dropped() -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+
+        struct GateReader {
+            started_tx: Option<crossbeam_channel::Sender<()>>,
+            release_rx: crossbeam_channel::Receiver<()>,
+            done: bool,
+        }
+
+        impl Read for GateReader {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if self.done {
+                    return Ok(0);
+                }
+                if let Some(started_tx) = self.started_tx.take() {
+                    let _ = started_tx.send(());
+                }
+                let _ = self.release_rx.recv();
+                self.done = true;
+                out[..4].copy_from_slice(b"gate");
+                Ok(4)
+            }
+        }
+
+        struct CountingChunkReader {
+            remaining_chunks: usize,
+            reads: Arc<AtomicUsize>,
+        }
+
+        impl Read for CountingChunkReader {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                if self.remaining_chunks == 0 {
+                    return Ok(0);
+                }
+                self.remaining_chunks -= 1;
+                let count = out.len().min(1_024);
+                out[..count].fill(b'z');
+                Ok(count)
+            }
+        }
+
+        let pool = CachedBodyStreamPool::start(1)?;
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+
+        // Occupy the single worker so the cancelled job is queued before pickup.
+        let (gate_body_tx, mut gate_body_rx) = mpsc::unbounded_channel();
+        let (gate_completion_tx, gate_completion_rx) = oneshot::channel();
+        pool.submit(CachedBodyStreamJob {
+            body: CachedBodyReader::Boxed(Box::new(GateReader {
+                started_tx: Some(started_tx),
+                release_rx,
+                done: false,
+            })),
+            body_tx: gate_body_tx,
+            completion_tx: gate_completion_tx,
+        })
+        .map_err(|_| anyhow!("pool should accept gate job"))?;
+        started_rx.recv().expect("gate worker should start");
+
+        let cancelled_reads = Arc::new(AtomicUsize::new(0));
+        let (cancelled_body_tx, cancelled_body_rx) = mpsc::unbounded_channel();
+        let (cancelled_completion_tx, cancelled_completion_rx) = oneshot::channel();
+        pool.submit(CachedBodyStreamJob {
+            body: CachedBodyReader::Boxed(Box::new(CountingChunkReader {
+                remaining_chunks: 16,
+                reads: Arc::clone(&cancelled_reads),
+            })),
+            body_tx: cancelled_body_tx,
+            completion_tx: cancelled_completion_tx,
+        })
+        .map_err(|_| anyhow!("pool should accept queued cancelled job"))?;
+        drop(cancelled_body_rx);
+
+        release_tx.send(()).expect("gate worker should unblock");
+        let mut gate_bytes = Vec::new();
+        while let Some(chunk) = gate_body_rx.recv().await {
+            gate_bytes.extend_from_slice(&chunk);
+        }
+        gate_completion_rx.await??;
+        assert_eq!(gate_bytes, b"gate");
+
+        cancelled_completion_rx.await??;
+        assert_eq!(
+            cancelled_reads.load(Ordering::SeqCst),
+            0,
+            "dropped receiver before pickup should skip reading cached body chunks"
+        );
+
+        // Follow-up job verifies worker remains healthy after cancellation.
+        let (ok_body_tx, mut ok_body_rx) = mpsc::unbounded_channel();
+        let (ok_completion_tx, ok_completion_rx) = oneshot::channel();
+        let follow_up_reads = Arc::new(AtomicUsize::new(0));
+        pool.submit(CachedBodyStreamJob {
+            body: CachedBodyReader::Boxed(Box::new(CountingChunkReader {
+                remaining_chunks: 2,
+                reads: Arc::clone(&follow_up_reads),
+            })),
+            body_tx: ok_body_tx,
+            completion_tx: ok_completion_tx,
+        })
+        .map_err(|_| anyhow!("pool should accept follow-up job"))?;
+        let mut ok_bytes = Vec::new();
+        while let Some(chunk) = ok_body_rx.recv().await {
+            ok_bytes.extend_from_slice(&chunk);
+        }
+        ok_completion_rx.await??;
+        assert_eq!(ok_bytes.len(), 2_048);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_body_stream_pool_propagates_read_errors_and_keeps_worker_healthy() -> Result<()>
+    {
+        struct FailingReader;
+
+        impl Read for FailingReader {
+            fn read(&mut self, _out: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("simulated disk read failure"))
+            }
+        }
+
+        let pool = CachedBodyStreamPool::start(1)?;
+        let (err_body_tx, mut err_body_rx) = mpsc::unbounded_channel();
+        let (err_completion_tx, err_completion_rx) = oneshot::channel();
+        pool.submit(CachedBodyStreamJob {
+            body: CachedBodyReader::Boxed(Box::new(FailingReader)),
+            body_tx: err_body_tx,
+            completion_tx: err_completion_tx,
+        })
+        .map_err(|_| anyhow!("pool should accept failing job"))?;
+
+        assert!(err_body_rx.recv().await.is_none());
+        let error = err_completion_rx
+            .await?
+            .expect_err("disk read failure should propagate via completion channel");
+        assert!(
+            error
+                .to_string()
+                .contains("failed to read cached raw streaming response body"),
+            "unexpected error: {error}"
+        );
+
+        let (ok_body_tx, mut ok_body_rx) = mpsc::unbounded_channel();
+        let (ok_completion_tx, ok_completion_rx) = oneshot::channel();
+        pool.submit(CachedBodyStreamJob {
+            body: CachedBodyReader::Boxed(Box::new(std::io::Cursor::new(b"healthy".to_vec()))),
+            body_tx: ok_body_tx,
+            completion_tx: ok_completion_tx,
+        })
+        .map_err(|_| anyhow!("pool should stay healthy after read error"))?;
+        let mut received = Vec::new();
+        while let Some(chunk) = ok_body_rx.recv().await {
+            received.extend_from_slice(&chunk);
+        }
+        ok_completion_rx.await??;
+        assert_eq!(received, b"healthy");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn complete_cached_streaming_raw_job_streams_file_through_shared_pool() -> Result<()> {
+        let temp_path = std::env::temp_dir().join(format!(
+            "moli-fetch-cached-stream-{}-{:?}.bin",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let expected: Vec<u8> = (0..40_000usize).map(|idx| (idx % 251) as u8).collect();
+        std::fs::write(&temp_path, &expected)?;
+        let file = File::open(&temp_path)?;
+
+        let final_url = "http://example.test/cached.bin".to_owned();
+        let metadata = moli_http_cache::HttpCacheEntryMetadata::new(
+            final_url.clone(),
+            final_url.clone(),
+            200,
+            vec![(
+                "content-type".to_owned(),
+                "application/octet-stream".to_owned(),
+            )],
+            1,
+            Some(60),
+            Vec::new(),
+        );
+        let cached = CachedStreamingResponseLookup {
+            key: "0123456789abcdef".to_owned(),
+            metadata,
+            final_url: final_url.clone(),
+            status: 200,
+            headers: vec![(
+                "content-type".to_owned(),
+                "application/octet-stream".to_owned(),
+            )],
+            body: BufReader::new(file),
+            expires_at_unix_ms: Some(60),
+            force_validate: false,
+        };
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (body_tx, mut body_rx) = mpsc::unbounded_channel();
+        let (completion_tx, completion_rx) = oneshot::channel();
+        let cancel_handle = FetchCancelHandle::new();
+        let job = StreamingRawRuntimeJob::new(
+            Request::get(&final_url)?,
+            started_tx,
+            body_tx,
+            completion_tx,
+            cancel_handle.clone(),
+        );
+
+        complete_cached_streaming_raw_job(job, cached, None);
+
+        assert!(cancel_handle.response_completion_is_committed());
+        let started = started_rx.await??;
+        assert!(started.from_cache);
+        assert_eq!(started.status, 200);
+        let mut received = Vec::new();
+        while let Some(chunk) = body_rx.recv().await {
+            received.extend_from_slice(&chunk);
+        }
+        completion_rx.await??;
+        assert_eq!(received, expected);
+
+        let _ = std::fs::remove_file(&temp_path);
         Ok(())
     }
 }

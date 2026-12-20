@@ -1,27 +1,32 @@
 use std::{
     fs::{self, File},
-    io::{self, Write},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::Result;
 
 use crate::{
-    eviction::prune_cache_to_max_bytes,
+    eviction::{CacheIndex, IndexedEntry},
     metadata::{HttpCacheEntryMetadata, read_published_body_file, write_metadata_file},
 };
+
+pub(crate) const BODY_WRITER_BUFFER_BYTES: usize = 32 * 1024;
 
 /// Streaming writer for one cache entry body.
 #[derive(Debug)]
 pub struct HttpCacheBodyWriter {
     pub(crate) entry_dir: PathBuf,
+    pub(crate) entry_key: String,
     pub(crate) root: PathBuf,
     pub(crate) body_path: PathBuf,
     pub(crate) body_name: String,
-    pub(crate) file: Option<File>,
+    pub(crate) file: Option<BufWriter<File>>,
     pub(crate) max_bytes: Option<u64>,
     pub(crate) body_bytes_written: u64,
     pub(crate) finished: bool,
+    pub(crate) index: Arc<CacheIndex>,
 }
 
 impl HttpCacheBodyWriter {
@@ -69,18 +74,27 @@ impl HttpCacheBodyWriter {
 
         let previous_body_name = read_published_body_file(&self.entry_dir);
         let metadata = metadata.with_body_file(self.body_name.clone());
-        write_metadata_file(&self.entry_dir, &metadata)?;
+        let meta_bytes = write_metadata_file(&self.entry_dir, &metadata)?;
+        self.finished = true;
 
         remove_replaced_body_file(
             &self.entry_dir,
             previous_body_name.as_deref(),
             &self.body_name,
         );
-        if let Some(max_bytes) = self.max_bytes {
-            prune_cache_to_max_bytes(&self.root, max_bytes, &self.entry_dir);
-        }
+        self.index.record_write(
+            &self.root,
+            &self.entry_key,
+            IndexedEntry {
+                last_used_at_unix_ms: metadata.last_used_at_unix_ms,
+                last_persisted_touch_unix_ms: metadata.last_used_at_unix_ms,
+                meta_bytes,
+                non_meta_bytes: self.body_bytes_written,
+                body_file: Some(self.body_name.clone()),
+            },
+            self.max_bytes,
+        );
 
-        self.finished = true;
         Ok(())
     }
 }

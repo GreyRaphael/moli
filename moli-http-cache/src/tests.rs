@@ -1146,3 +1146,328 @@ fn quota_prunes_orphaned_entry_directories() -> Result<()> {
     let _ = fs::remove_dir_all(root);
     Ok(())
 }
+
+#[test]
+fn incremental_eviction_avoids_rescanning_disk_across_writes_and_store_instances() -> Result<()> {
+    let root = temp_root("incremental-eviction");
+    let store = HttpCacheStore::with_max_bytes(&root, Some(4_500));
+    let body = vec![b'a'; 1024];
+
+    for idx in 1..=3u64 {
+        let url = format!("http://example.test/item-{idx}");
+        let key = HttpCacheStore::key_for_url(&url);
+        store.store_body(
+            &key,
+            test_metadata(&url, 200, Vec::new(), idx, Some(idx + 60)),
+            &body,
+        )?;
+    }
+    assert_eq!(
+        store.disk_scan_count_for_testing(),
+        1,
+        "only the first quota-bounded write should hydrate the cache index from disk"
+    );
+
+    // Mirror moli-fetch's per-request HttpCacheStore::with_max_bytes construction.
+    let reopened = HttpCacheStore::with_max_bytes(&root, Some(4_500));
+    for idx in 4..=6u64 {
+        let url = format!("http://example.test/item-{idx}");
+        let key = HttpCacheStore::key_for_url(&url);
+        reopened.store_body(
+            &key,
+            test_metadata(&url, 200, Vec::new(), idx, Some(idx + 60)),
+            &body,
+        )?;
+    }
+    assert_eq!(
+        reopened.disk_scan_count_for_testing(),
+        1,
+        "subsequent writes and evictions across store instances must use the in-memory index"
+    );
+
+    for evicted_idx in 1..=3u64 {
+        let key = HttpCacheStore::key_for_url(&format!("http://example.test/item-{evicted_idx}"));
+        assert!(
+            load_test_entry(&reopened, &key)?.is_none(),
+            "oldest entry item-{evicted_idx} should be evicted"
+        );
+    }
+    for kept_idx in 4..=6u64 {
+        let key = HttpCacheStore::key_for_url(&format!("http://example.test/item-{kept_idx}"));
+        assert!(
+            load_test_entry(&reopened, &key)?.is_some(),
+            "newest entry item-{kept_idx} should be retained"
+        );
+    }
+
+    let stats = reopened.stats()?;
+    assert!(stats.total_bytes <= 4_500);
+    assert_eq!(
+        reopened.tracked_total_bytes_for_testing(),
+        Some(stats.total_bytes)
+    );
+
+    let _ = fs::remove_dir_all(root);
+    Ok(())
+}
+
+#[test]
+fn incremental_index_tracks_replacements_removals_refresh_and_clear() -> Result<()> {
+    let root = temp_root("incremental-accounting");
+    let store = HttpCacheStore::with_max_bytes(&root, Some(10_000));
+    let first_key = HttpCacheStore::key_for_url("http://example.test/first");
+    let second_key = HttpCacheStore::key_for_url("http://example.test/second");
+
+    store.store_body(
+        &first_key,
+        test_metadata("http://example.test/first", 200, Vec::new(), 1, Some(60)),
+        &vec![b'1'; 512],
+    )?;
+    store.store_body(
+        &second_key,
+        test_metadata("http://example.test/second", 200, Vec::new(), 2, Some(60)),
+        &vec![b'2'; 512],
+    )?;
+    assert_eq!(
+        store.tracked_total_bytes_for_testing(),
+        Some(store.stats()?.total_bytes)
+    );
+
+    // Replacing an entry should update the tracked size without double-counting.
+    store.store_body(
+        &first_key,
+        test_metadata("http://example.test/first", 200, Vec::new(), 3, Some(60)),
+        &vec![b'x'; 2_048],
+    )?;
+    assert_eq!(
+        store.tracked_total_bytes_for_testing(),
+        Some(store.stats()?.total_bytes)
+    );
+
+    // 304 metadata refresh should track the new meta.json size.
+    let mut loaded = store
+        .load_reader(&second_key)?
+        .expect("second entry should load");
+    loaded.metadata.headers.push((
+        "x-extra-header".to_owned(),
+        "a-longer-value-to-grow-meta-json".to_owned(),
+    ));
+    loaded.metadata.last_used_at_unix_ms = 4;
+    store.refresh_loaded_entry_metadata(&second_key, &loaded.metadata)?;
+    assert_eq!(
+        store.tracked_total_bytes_for_testing(),
+        Some(store.stats()?.total_bytes)
+    );
+
+    // Explicit removal should subtract the entry bytes.
+    store.remove_entry(&first_key)?;
+    assert_eq!(
+        store.tracked_total_bytes_for_testing(),
+        Some(store.stats()?.total_bytes)
+    );
+    assert_eq!(store.disk_scan_count_for_testing(), 1);
+
+    // Clear resets the index so a subsequent write re-hydrates cleanly.
+    store.clear()?;
+    assert_eq!(store.tracked_total_bytes_for_testing(), None);
+    store.store_body(
+        &first_key,
+        test_metadata("http://example.test/first", 200, Vec::new(), 5, Some(60)),
+        b"after-clear",
+    )?;
+    assert_eq!(
+        store.tracked_total_bytes_for_testing(),
+        Some(store.stats()?.total_bytes)
+    );
+
+    let _ = fs::remove_dir_all(root);
+    Ok(())
+}
+
+#[test]
+fn concurrent_write_during_hydration_does_not_block_and_merges_before_eviction() -> Result<()> {
+    use std::sync::mpsc;
+
+    let root = temp_root("concurrent-hydration");
+    let seed_store = HttpCacheStore::new(&root);
+    let first_key = HttpCacheStore::key_for_url("http://example.test/first");
+    let second_key = HttpCacheStore::key_for_url("http://example.test/second");
+    let third_key = HttpCacheStore::key_for_url("http://example.test/third");
+    let body = vec![b'b'; 1024];
+
+    seed_store.store_body(
+        &first_key,
+        test_metadata("http://example.test/first", 200, Vec::new(), 1, Some(60)),
+        &body,
+    )?;
+    seed_store.store_body(
+        &second_key,
+        test_metadata("http://example.test/second", 200, Vec::new(), 2, Some(60)),
+        &body,
+    )?;
+
+    let store = HttpCacheStore::with_max_bytes(&root, Some(3_000));
+    let trim_store = store.clone();
+    let (scan_started_tx, scan_started_rx) = mpsc::channel();
+    let (resume_scan_tx, resume_scan_rx) = mpsc::channel();
+
+    let trim_handle = std::thread::spawn(move || {
+        trim_store.trim_to_max_bytes_with_hook(|| {
+            let _ = scan_started_tx.send(());
+            let _ = resume_scan_rx.recv();
+        });
+    });
+
+    scan_started_rx
+        .recv()
+        .expect("background hydration should begin");
+
+    // Must complete without waiting for the paused background scan.
+    store.store_body(
+        &third_key,
+        test_metadata("http://example.test/third", 200, Vec::new(), 3, Some(60)),
+        &body,
+    )?;
+
+    resume_scan_tx
+        .send(())
+        .expect("background hydration should still be waiting");
+    trim_handle
+        .join()
+        .expect("background hydration thread should not panic");
+
+    assert!(
+        load_test_entry(&store, &first_key)?.is_none(),
+        "oldest entry should be pruned once hydration merges concurrent writes"
+    );
+    assert!(load_test_entry(&store, &second_key)?.is_some());
+    assert!(load_test_entry(&store, &third_key)?.is_some());
+    assert_eq!(
+        store.tracked_total_bytes_for_testing(),
+        Some(store.stats()?.total_bytes)
+    );
+
+    let _ = fs::remove_dir_all(root);
+    Ok(())
+}
+
+#[test]
+fn touch_loaded_entry_throttles_disk_writes_while_preserving_in_memory_lru_order() -> Result<()> {
+    let root = temp_root("throttled-touch");
+    let store = HttpCacheStore::with_max_bytes(&root, Some(3_000)).with_touch_throttle_ms(60_000);
+    let first_key = HttpCacheStore::key_for_url("http://example.test/first");
+    let second_key = HttpCacheStore::key_for_url("http://example.test/second");
+    let third_key = HttpCacheStore::key_for_url("http://example.test/third");
+    let body = vec![b't'; 1024];
+
+    store.store_body(
+        &first_key,
+        test_metadata(
+            "http://example.test/first",
+            200,
+            Vec::new(),
+            1_000_000,
+            Some(2_000_000),
+        ),
+        &body,
+    )?;
+    store.store_body(
+        &second_key,
+        test_metadata(
+            "http://example.test/second",
+            200,
+            Vec::new(),
+            1_000_010,
+            Some(2_000_000),
+        ),
+        &body,
+    )?;
+
+    // Touch within the 60s throttle window: skip disk meta.json rewrite,
+    // but still promote `first` ahead of `second` in memory.
+    let first = load_test_entry(&store, &first_key)?.expect("first entry should load");
+    store.touch_loaded_entry_at_unix_ms(&first_key, &first.metadata, 1_000_020)?;
+    let on_disk_during_throttle = read_metadata_file(&store.entry_dir(&first_key).join(META_FILE))
+        .expect("metadata should stay readable");
+    assert_eq!(
+        on_disk_during_throttle.last_used_at_unix_ms, 1_000_000,
+        "touch within throttle window must not rewrite meta.json on disk"
+    );
+
+    // Storing `third` triggers eviction: `second` must be evicted while `first` survives.
+    store.store_body(
+        &third_key,
+        test_metadata(
+            "http://example.test/third",
+            200,
+            Vec::new(),
+            1_000_015,
+            Some(2_000_000),
+        ),
+        &body,
+    )?;
+    assert!(
+        load_test_entry(&store, &first_key)?.is_some(),
+        "throttled in-memory touch must protect entry from premature eviction"
+    );
+    assert!(
+        load_test_entry(&store, &second_key)?.is_none(),
+        "untouched entry should be evicted before the recently read entry"
+    );
+    assert!(load_test_entry(&store, &third_key)?.is_some());
+
+    // Once the throttle window elapses, touch should persist to meta.json on disk.
+    store.touch_loaded_entry_at_unix_ms(&first_key, &first.metadata, 1_060_000)?;
+    let on_disk_after_window = read_metadata_file(&store.entry_dir(&first_key).join(META_FILE))
+        .expect("metadata should stay readable");
+    assert_eq!(
+        on_disk_after_window.last_used_at_unix_ms, 1_060_000,
+        "touch after throttle window should persist updated timestamp to disk"
+    );
+    assert_eq!(
+        store.tracked_total_bytes_for_testing(),
+        Some(store.stats()?.total_bytes)
+    );
+
+    let _ = fs::remove_dir_all(root);
+    Ok(())
+}
+
+#[test]
+fn buffered_body_writer_flushes_multi_chunk_payload_and_cleans_up_aborted_writes() -> Result<()> {
+    let root = temp_root("buffered-writer");
+    let store = HttpCacheStore::new(&root);
+    let committed_key = HttpCacheStore::key_for_url("http://example.test/large");
+    let aborted_key = HttpCacheStore::key_for_url("http://example.test/aborted");
+
+    let mut expected = Vec::new();
+    let mut writer = store.create_body_writer(&committed_key)?;
+    for chunk_idx in 0..96u8 {
+        let chunk = vec![chunk_idx; 1027];
+        expected.extend_from_slice(&chunk);
+        writer.write_all(&chunk)?;
+    }
+    writer.finish(test_metadata(
+        "http://example.test/large",
+        200,
+        Vec::new(),
+        1,
+        Some(60),
+    ))?;
+
+    let cached = load_test_entry(&store, &committed_key)?.expect("entry should be readable");
+    assert_eq!(cached.body, expected);
+
+    {
+        let mut aborted_writer = store.create_body_writer(&aborted_key)?;
+        aborted_writer.write_all(b"buffered-but-never-finished")?;
+    }
+    assert!(load_test_entry(&store, &aborted_key)?.is_none());
+    assert!(
+        !store.entry_dir(&aborted_key).exists(),
+        "dropping an unfinished buffered writer must clean up its entry directory"
+    );
+
+    let _ = fs::remove_dir_all(root);
+    Ok(())
+}

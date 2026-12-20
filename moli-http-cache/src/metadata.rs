@@ -66,10 +66,27 @@ impl HttpCacheEntryMetadata {
     }
 }
 
+struct CountingWriter<W> {
+    inner: W,
+    bytes_written: u64,
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.bytes_written = self.bytes_written.saturating_add(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 pub(crate) fn write_metadata_file(
     entry_dir: &Path,
     metadata: &HttpCacheEntryMetadata,
-) -> Result<()> {
+) -> Result<u64> {
     let tmp_meta_path = entry_dir.join(format!("meta.{}.tmp", unique_suffix()));
     let tmp_meta_file = OpenOptions::new()
         .create_new(true)
@@ -81,7 +98,10 @@ pub(crate) fn write_metadata_file(
                 tmp_meta_path.display()
             )
         })?;
-    let mut tmp_meta_writer = BufWriter::new(tmp_meta_file);
+    let mut tmp_meta_writer = CountingWriter {
+        inner: BufWriter::new(tmp_meta_file),
+        bytes_written: 0,
+    };
     // Stream metadata directly to the temp file; even small cache metadata
     // should follow the same no-extra-buffering rule as response bodies.
     serde_json::to_writer(&mut tmp_meta_writer, metadata).with_context(|| {
@@ -96,6 +116,7 @@ pub(crate) fn write_metadata_file(
             tmp_meta_path.display()
         )
     })?;
+    let bytes_written = tmp_meta_writer.bytes_written;
     // Close the temp file before rename. Unix allows renaming an open file, but
     // Windows usually does not, so keep the publish path portable.
     drop(tmp_meta_writer);
@@ -107,7 +128,7 @@ pub(crate) fn write_metadata_file(
             meta_path.display()
         )
     })?;
-    Ok(())
+    Ok(bytes_written)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,11 +152,25 @@ pub(crate) fn read_metadata_file(
     serde_json::from_reader(reader).map_err(|_| ReadMetadataError::Invalid)
 }
 
+#[cfg(test)]
 pub(crate) fn touch_metadata_last_used_if_body_matches(
     entry_dir: &Path,
     expected_body_file: &str,
     last_used_at_unix_ms: u64,
 ) -> Result<()> {
+    let _ = touch_metadata_last_used_if_body_matches_returning_size(
+        entry_dir,
+        expected_body_file,
+        last_used_at_unix_ms,
+    )?;
+    Ok(())
+}
+
+pub(crate) fn touch_metadata_last_used_if_body_matches_returning_size(
+    entry_dir: &Path,
+    expected_body_file: &str,
+    last_used_at_unix_ms: u64,
+) -> Result<Option<u64>> {
     let mut metadata =
         read_metadata_file(&entry_dir.join(META_FILE)).map_err(|error| match error {
             ReadMetadataError::Missing => anyhow!("HTTP cache metadata disappeared before touch"),
@@ -145,10 +180,10 @@ pub(crate) fn touch_metadata_last_used_if_body_matches(
             ReadMetadataError::Io => anyhow!("failed to read HTTP cache metadata before touch"),
         })?;
     if metadata.body_file != expected_body_file {
-        return Ok(());
+        return Ok(None);
     }
     metadata.last_used_at_unix_ms = last_used_at_unix_ms;
-    write_metadata_file(entry_dir, &metadata)
+    write_metadata_file(entry_dir, &metadata).map(Some)
 }
 
 pub(crate) fn read_published_body_file(entry_dir: &Path) -> Option<String> {
