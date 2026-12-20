@@ -71,6 +71,7 @@ struct BrowserResourceRuntimeOwnerSet {
     binding: BrowserResourceRuntimeBinding,
     active_runtime_id: Option<u64>,
     owners: Vec<BrowserResourceRuntimeOwner>,
+    total_created_owners: usize,
     terminal: bool,
     _thread_affine: PhantomData<Rc<()>>,
 }
@@ -102,23 +103,37 @@ pub struct BrowserResourceRuntimeOwnerRegistrar {
 #[derive(Clone, Debug)]
 pub(crate) struct BrowserResourceRuntimeBinding {
     root_id: u64,
-    inner: Arc<RwLock<BrowserResourceRuntime>>,
+    inner: Arc<RwLock<Option<BrowserResourceRuntime>>>,
 }
 
 impl BrowserResourceRuntimeBinding {
     fn new(root_id: u64, runtime: BrowserResourceRuntime) -> Self {
         Self {
             root_id,
-            inner: Arc::new(RwLock::new(runtime)),
+            inner: Arc::new(RwLock::new(Some(runtime))),
         }
     }
 
-    pub(crate) fn current(&self) -> BrowserResourceRuntime {
+    fn new_deferred(root_id: u64) -> Self {
+        Self {
+            root_id,
+            inner: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub(crate) fn current_if_initialized(&self) -> Option<BrowserResourceRuntime> {
         self.inner.read().clone()
     }
 
+    pub(crate) fn current(&self) -> BrowserResourceRuntime {
+        self.inner
+            .read()
+            .clone()
+            .expect("browser resource runtime binding must be initialized before direct access")
+    }
+
     fn replace(&self, runtime: BrowserResourceRuntime) {
-        *self.inner.write() = runtime;
+        *self.inner.write() = Some(runtime);
     }
 }
 
@@ -304,6 +319,23 @@ impl BrowserResourceRuntimeOwnerSet {
             binding,
             active_runtime_id: Some(owner.runtime_id),
             owners: vec![owner],
+            total_created_owners: 1,
+            terminal: false,
+            _thread_affine: PhantomData,
+        }
+    }
+
+    fn new_deferred(root_id: u64, binding: BrowserResourceRuntimeBinding) -> Self {
+        assert_eq!(
+            root_id, binding.root_id,
+            "owner root/binding identity mismatch"
+        );
+        Self {
+            root_id,
+            binding,
+            active_runtime_id: None,
+            owners: Vec::new(),
+            total_created_owners: 0,
             terminal: false,
             _thread_affine: PhantomData,
         }
@@ -323,6 +355,7 @@ impl BrowserResourceRuntimeOwnerSet {
         // This is one closed operation over a root-bound binding: no arbitrary
         // callback can re-enter the RefCell between registration and swap.
         self.owners.push(owner);
+        self.total_created_owners = self.total_created_owners.saturating_add(1);
         self.binding.replace(runtime.clone());
         self.active_runtime_id = Some(runtime.runtime_id_for_diagnostics());
         let _ = self.reap_retired();
@@ -350,12 +383,19 @@ impl BrowserResourceRuntimeOwnerSet {
         Ok(())
     }
 
-    fn current_registered(&mut self) -> Result<BrowserResourceRuntime, &'static str> {
+    fn current_registered_if_initialized(
+        &mut self,
+    ) -> Result<Option<BrowserResourceRuntime>, &'static str> {
         if self.terminal {
             return Err("browser resource runtime owner root is shut down");
         }
         let _ = self.reap_retired();
-        let runtime = self.binding.current();
+        let Some(runtime) = self.binding.current_if_initialized() else {
+            if self.active_runtime_id.is_some() {
+                return Err("browser resource runtime binding has no active registered owner");
+            }
+            return Ok(None);
+        };
         let runtime_id = runtime.runtime_id_for_diagnostics();
         if Some(runtime_id) != self.active_runtime_id
             || !self
@@ -365,7 +405,18 @@ impl BrowserResourceRuntimeOwnerSet {
         {
             return Err("browser resource runtime binding has no active registered owner");
         }
-        Ok(runtime)
+        Ok(Some(runtime))
+    }
+
+    fn current_registered(&mut self) -> Result<BrowserResourceRuntime, &'static str> {
+        if let Some(runtime) = self.current_registered_if_initialized()? {
+            return Ok(runtime);
+        }
+        let registration = BrowserResourceRuntimeOwner::new(
+            &FetchConfig::default(),
+            moli_cookie_jar::new_shared_browser_cookie_store(),
+        );
+        self.replace_owned(registration)
     }
 
     fn validate_registered(&self, runtime: &BrowserResourceRuntime) -> Result<(), &'static str> {
@@ -438,6 +489,20 @@ impl BrowserResourceRuntimeOwnerRoot {
         )
     }
 
+    pub(crate) fn new_deferred() -> (Self, BrowserResourceRuntimeBinding) {
+        let root_id = NEXT_BROWSER_RESOURCE_OWNER_ROOT_ID
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        let binding = BrowserResourceRuntimeBinding::new_deferred(root_id);
+        let owners = BrowserResourceRuntimeOwnerSet::new_deferred(root_id, binding.clone());
+        (
+            Self {
+                inner: Rc::new(RefCell::new(owners)),
+            },
+            binding,
+        )
+    }
+
     pub(crate) fn registrar(&self) -> BrowserResourceRuntimeOwnerRegistrar {
         let root_id = self.inner.borrow().root_id;
         BrowserResourceRuntimeOwnerRegistrar {
@@ -453,6 +518,14 @@ impl BrowserResourceRuntimeOwnerRoot {
 
     pub fn shutdown_and_join(&self) {
         self.inner.borrow_mut().shutdown_and_join();
+    }
+
+    pub fn live_owner_count_for_diagnostics(&self) -> usize {
+        self.inner.borrow().owners.len()
+    }
+
+    pub fn total_created_owner_count_for_diagnostics(&self) -> usize {
+        self.inner.borrow().total_created_owners
     }
 
     #[cfg(test)]
@@ -521,6 +594,19 @@ impl BrowserResourceRuntimeOwnerRegistrar {
             return Err("browser resource runtime registrar/root identity mismatch");
         }
         owners.adopt_registered(runtime)
+    }
+
+    pub(crate) fn current_registered_if_initialized(
+        &self,
+    ) -> Result<Option<BrowserResourceRuntime>, &'static str> {
+        let Some(root) = self.inner.upgrade() else {
+            return Err("browser resource runtime owner root has been dropped");
+        };
+        let mut owners = root.borrow_mut();
+        if self.root_id != owners.root_id {
+            return Err("browser resource runtime registrar/root identity mismatch");
+        }
+        owners.current_registered_if_initialized()
     }
 
     pub(crate) fn current_registered(&self) -> Result<BrowserResourceRuntime, &'static str> {
@@ -822,5 +908,68 @@ mod tests {
         assert_eq!(root.owner_count_for_testing(), 0);
         server.await?;
         Ok(())
+    }
+
+    #[test]
+    fn deferred_owner_root_starts_without_fetch_client_and_registers_real_client_once() {
+        let (root, binding) = BrowserResourceRuntimeOwnerRoot::new_deferred();
+        let registrar = root.registrar();
+
+        assert_eq!(root.owner_count_for_testing(), 0);
+        assert_eq!(root.total_created_owner_count_for_diagnostics(), 0);
+        assert!(binding.current_if_initialized().is_none());
+        assert!(
+            registrar
+                .current_registered_if_initialized()
+                .expect("deferred root should still be live")
+                .is_none()
+        );
+
+        let real_cookie_store = new_shared_browser_cookie_store();
+        let installed = registrar
+            .replace_owned(BrowserResourceRuntimeOwner::new(
+                &FetchConfig::default(),
+                real_cookie_store.clone(),
+            ))
+            .expect("first real registration should succeed on deferred root");
+        assert_eq!(root.owner_count_for_testing(), 1);
+        assert_eq!(root.total_created_owner_count_for_diagnostics(), 1);
+        assert!(Arc::ptr_eq(&installed.cookie_store(), &real_cookie_store));
+        assert!(
+            binding
+                .current_if_initialized()
+                .expect("binding should now be populated")
+                .shares_state_with(&installed)
+        );
+
+        root.shutdown_and_join();
+        assert_eq!(root.owner_count_for_testing(), 0);
+        assert!(
+            registrar.current_registered_if_initialized().is_err(),
+            "terminal deferred root must reject lookup"
+        );
+    }
+
+    #[test]
+    fn deferred_owner_root_lazily_materializes_on_direct_current_registered_request() {
+        let (root, binding) = BrowserResourceRuntimeOwnerRoot::new_deferred();
+        let registrar = root.registrar();
+        assert_eq!(root.owner_count_for_testing(), 0);
+
+        let runtime = registrar
+            .current_registered()
+            .expect("direct current_registered should lazily initialize default runtime");
+        assert_eq!(root.owner_count_for_testing(), 1);
+        assert_eq!(root.total_created_owner_count_for_diagnostics(), 1);
+        assert!(binding.current().shares_state_with(&runtime));
+
+        let same = registrar
+            .current_registered()
+            .expect("second lookup should reuse lazily initialized runtime");
+        assert!(same.shares_state_with(&runtime));
+        assert_eq!(root.total_created_owner_count_for_diagnostics(), 1);
+
+        root.shutdown_and_join();
+        assert_eq!(root.owner_count_for_testing(), 0);
     }
 }

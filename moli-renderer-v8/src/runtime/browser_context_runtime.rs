@@ -372,6 +372,25 @@ impl RendererBrowserContextRuntime {
     pub fn new_with_service_worker_resource_store(
         service_worker_resource_store: crate::SharedServiceWorkerResourceStore,
     ) -> RendererBrowserContextRuntimeOwner {
+        // Defer FetchClient creation when no persisted Service Worker
+        // registrations exist so callers can register their real FetchConfig
+        // and cookie store once instead of building and discarding a default
+        // FetchClient with two OS threads.
+        if service_worker_resource_store.lock().is_empty() {
+            let (resource_runtime_owner_root, browser_resource_runtime_binding) =
+                crate::network::BrowserResourceRuntimeOwnerRoot::new_deferred();
+            let runtime =
+                Self::new_with_service_worker_resource_store_and_browser_resource_runtime_binding(
+                    service_worker_resource_store,
+                    browser_resource_runtime_binding,
+                );
+            return RendererBrowserContextRuntimeOwner {
+                runtime: Some(runtime),
+                producer_registry: RendererProducerRegistry::new(),
+                resource_runtime_owner_root: Some(resource_runtime_owner_root),
+            };
+        }
+
         let browser_resource_runtime_owner = crate::network::BrowserResourceRuntimeOwner::new(
             &moli_fetch::FetchConfig::default(),
             moli_cookie_jar::new_shared_browser_cookie_store(),
@@ -421,12 +440,8 @@ impl RendererBrowserContextRuntime {
         message_port_registry: crate::message_port_runtime::SharedMessagePortRegistry,
         broadcast_channel_registry: crate::broadcast_channel_runtime::SharedBroadcastChannelRegistry,
     ) -> RendererBrowserContextRuntimeOwner {
-        let browser_resource_runtime_owner = crate::network::BrowserResourceRuntimeOwner::new(
-            &moli_fetch::FetchConfig::default(),
-            moli_cookie_jar::new_shared_browser_cookie_store(),
-        );
         let (resource_runtime_owner_root, browser_resource_runtime) =
-            crate::network::BrowserResourceRuntimeOwnerRoot::new(browser_resource_runtime_owner);
+            crate::network::BrowserResourceRuntimeOwnerRoot::new_deferred();
         let runtime = Self::from_parts(
             message_port_registry,
             broadcast_channel_registry,
@@ -447,12 +462,8 @@ impl RendererBrowserContextRuntime {
         broadcast_channel_registry: crate::broadcast_channel_runtime::SharedBroadcastChannelRegistry,
         shared_worker_runtime: crate::shared_worker_runtime::SharedWorkerRuntimeService,
     ) -> RendererBrowserContextRuntimeOwner {
-        let browser_resource_runtime_owner = crate::network::BrowserResourceRuntimeOwner::new(
-            &moli_fetch::FetchConfig::default(),
-            moli_cookie_jar::new_shared_browser_cookie_store(),
-        );
         let (resource_runtime_owner_root, browser_resource_runtime) =
-            crate::network::BrowserResourceRuntimeOwnerRoot::new(browser_resource_runtime_owner);
+            crate::network::BrowserResourceRuntimeOwnerRoot::new_deferred();
         let runtime = Self::from_parts(
             message_port_registry,
             broadcast_channel_registry,
@@ -568,6 +579,12 @@ impl RendererBrowserContextRuntime {
 
     pub fn browser_resource_runtime(&self) -> crate::network::BrowserResourceRuntime {
         self.inner.browser_resource_runtime.current()
+    }
+
+    pub fn browser_resource_runtime_if_initialized(
+        &self,
+    ) -> Option<crate::network::BrowserResourceRuntime> {
+        self.inner.browser_resource_runtime.current_if_initialized()
     }
 
     /// Stops browser-context producers before the external network owner root
@@ -803,6 +820,24 @@ impl RendererBrowserContextRuntimeOwner {
         }
     }
 
+    pub fn browser_resource_runtime(&self) -> crate::network::BrowserResourceRuntime {
+        self.owner_access()
+            .current_browser_resource_runtime()
+            .expect("live renderer browser context owner must provide a browser resource runtime")
+    }
+
+    pub fn live_resource_runtime_owner_count_for_diagnostics(&self) -> usize {
+        self.resource_runtime_owner_root
+            .as_ref()
+            .map_or(0, |root| root.live_owner_count_for_diagnostics())
+    }
+
+    pub fn total_created_resource_runtime_owner_count_for_diagnostics(&self) -> usize {
+        self.resource_runtime_owner_root
+            .as_ref()
+            .map_or(0, |root| root.total_created_owner_count_for_diagnostics())
+    }
+
     pub fn replace_browser_resource_runtime(
         &self,
         registration: crate::network::BrowserResourceRuntimeOwnerRegistration,
@@ -856,6 +891,13 @@ impl RendererBrowserContextRuntimeOwnerAccess {
         runtime: &super::JsRuntime,
     ) -> Result<(), &'static str> {
         self.producer_registrar.register(runtime)
+    }
+
+    pub fn current_browser_resource_runtime_if_initialized(
+        &self,
+    ) -> Result<Option<crate::network::BrowserResourceRuntime>, &'static str> {
+        self.resource_runtime_registrar
+            .current_registered_if_initialized()
     }
 
     pub fn current_browser_resource_runtime(
@@ -1328,5 +1370,55 @@ mod tests {
             "escaped terminal renderer handle must not admit new work"
         );
         assert_single_page_reservation_release(&mut output_rx, stale_token).await;
+    }
+
+    #[test]
+    fn new_browser_context_defers_fetch_client_until_first_real_registration() {
+        let mut owner = RendererBrowserContextRuntime::new();
+        let access = owner.owner_access();
+
+        assert_eq!(owner.live_resource_runtime_owner_count_for_diagnostics(), 0);
+        assert_eq!(
+            owner.total_created_resource_runtime_owner_count_for_diagnostics(),
+            0
+        );
+        assert!(owner.browser_resource_runtime_if_initialized().is_none());
+        assert!(
+            access
+                .current_browser_resource_runtime_if_initialized()
+                .expect("deferred context owner should remain live")
+                .is_none()
+        );
+
+        let real_cookie_store = moli_cookie_jar::new_shared_browser_cookie_store();
+        let mut fetch_config = moli_fetch::FetchConfig::default();
+        fetch_config.set_user_agent("Moli/Single-Init-Context");
+        let installed = access
+            .replace_owned(crate::network::BrowserResourceRuntimeOwner::new(
+                &fetch_config,
+                real_cookie_store.clone(),
+            ))
+            .expect("first real FetchClient registration should succeed");
+
+        assert_eq!(owner.live_resource_runtime_owner_count_for_diagnostics(), 1);
+        assert_eq!(
+            owner.total_created_resource_runtime_owner_count_for_diagnostics(),
+            1,
+            "deferred context must create only one FetchClient on first real registration"
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            &installed.cookie_store(),
+            &real_cookie_store
+        ));
+        assert_eq!(
+            owner
+                .browser_resource_runtime()
+                .browser_identity()
+                .user_agent(),
+            "Moli/Single-Init-Context"
+        );
+
+        owner.shutdown_and_join();
+        assert_eq!(owner.live_resource_runtime_owner_count_for_diagnostics(), 0);
     }
 }

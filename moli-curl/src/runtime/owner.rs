@@ -30,6 +30,7 @@ use crate::{
     http::registry::HttpRegistry,
     websocket::{Submission, registry::WebSocketRegistry},
 };
+use moli_dns_resolver::DnsCachePartition;
 
 enum CurlOwnerEvent<H: Handler, C> {
     Command(Result<CurlRuntimeCommand<H, C>, crossbeam_channel::RecvError>),
@@ -54,6 +55,7 @@ impl<H: Handler, C> CurlRuntimeOwner<H, C> {
     /// Construct all native state on its owner thread, including the shared pool.
     pub(super) fn run(
         config: CurlMultiRuntimeConfig,
+        dns_cache_partition: DnsCachePartition,
         command_rx: Receiver<CurlRuntimeCommand<H, C>>,
         completion_tx: Sender<CurlMultiCompletion<H, C>>,
         waker_tx: Sender<MultiWaker>,
@@ -71,8 +73,11 @@ impl<H: Handler, C> CurlRuntimeOwner<H, C> {
             closed: false,
             poll_interval: config.poll_interval,
             diagnostics: Diagnostics::from_env(),
-            http: HttpRegistry::new(config, completion_tx),
-            websockets: WebSocketRegistry::new(websocket_rx),
+            http: HttpRegistry::new_with_dns_partition(config, completion_tx, dns_cache_partition),
+            websockets: WebSocketRegistry::new_with_dns_partition(
+                websocket_rx,
+                dns_cache_partition,
+            ),
             multi,
         };
         owner.drive();

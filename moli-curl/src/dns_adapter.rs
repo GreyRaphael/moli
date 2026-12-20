@@ -1,4 +1,4 @@
-use std::{collections::HashMap, hash::Hash, net::IpAddr, time::Instant};
+use std::{collections::HashMap, hash::Hash, net::IpAddr, sync::OnceLock, time::Instant};
 
 use anyhow::{Context, Result, anyhow};
 use crossbeam_channel::{Receiver, Sender};
@@ -7,6 +7,18 @@ use curl::{
     multi::MultiWaker,
 };
 use moli_dns_resolver::{DnsCachePartition, DnsLookupResult, DnsResolverService, DnsTarget};
+
+/// Process-shared default DNS cache partition for direct, unproxied requests.
+///
+/// Proxied requests and explicit `CURLOPT_RESOLVE` overrides stay curl-managed
+/// and never enter [`CurlDnsOwnerResidence`]. Sharing this default partition
+/// lets ephemeral or isolated browser contexts reuse `DnsResolverService`'s
+/// short positive cache while callers that require DNS cache isolation can
+/// still opt into an explicit [`DnsCachePartition::fresh()`].
+pub(crate) fn shared_dns_cache_partition() -> DnsCachePartition {
+    static SHARED_PARTITION: OnceLock<DnsCachePartition> = OnceLock::new();
+    *SHARED_PARTITION.get_or_init(DnsCachePartition::fresh)
+}
 
 /// Curl-side policy for DNS ownership before a transfer enters the multi set.
 ///
@@ -25,6 +37,8 @@ struct CurlDnsOriginResolution {
     /// Existing caller-provided `CURLOPT_RESOLVE` entries that must remain
     /// installed when the generated origin answer is added.
     static_entries: Vec<String>,
+    /// Optional explicit cache partition override for isolated requests.
+    partition: Option<DnsCachePartition>,
 }
 
 impl CurlDnsResolution {
@@ -37,12 +51,36 @@ impl CurlDnsResolution {
             origin: Some(Box::new(CurlDnsOriginResolution {
                 target,
                 static_entries,
+                partition: None,
             })),
         }
     }
 
+    /// Resolves `target` through an explicit isolated DNS cache partition
+    /// instead of inheriting the runtime's default partition.
+    pub fn resolve_origin_in_partition(
+        target: DnsTarget,
+        static_entries: Vec<String>,
+        partition: DnsCachePartition,
+    ) -> Self {
+        Self {
+            origin: Some(Box::new(CurlDnsOriginResolution {
+                target,
+                static_entries,
+                partition: Some(partition),
+            })),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn target(&self) -> Option<&DnsTarget> {
         self.origin.as_ref().map(|resolution| &resolution.target)
+    }
+
+    pub(crate) fn target_and_partition(&self) -> Option<(DnsTarget, Option<DnsCachePartition>)> {
+        self.origin
+            .as_ref()
+            .map(|resolution| (resolution.target.clone(), resolution.partition))
     }
 
     /// Installs a successful shared-resolver answer and consumes that policy.
@@ -108,13 +146,29 @@ pub(crate) struct CurlDnsOwnerResidence<I, P> {
 
 impl<I, P> Default for CurlDnsOwnerResidence<I, P> {
     fn default() -> Self {
+        Self::with_partition(shared_dns_cache_partition())
+    }
+}
+
+impl<I, P> CurlDnsOwnerResidence<I, P> {
+    pub(crate) fn with_partition(partition: DnsCachePartition) -> Self {
         let (completion_tx, completion_rx) = crossbeam_channel::unbounded();
         Self {
-            partition: DnsCachePartition::fresh(),
+            partition,
             completion_tx,
             completion_rx,
             waiting: HashMap::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_isolated_partition() -> Self {
+        Self::with_partition(DnsCachePartition::fresh())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn partition(&self) -> DnsCachePartition {
+        self.partition
     }
 }
 
@@ -135,7 +189,38 @@ where
         request_id: I,
         pending: P,
         target: DnsTarget,
+        partition_override: Option<DnsCachePartition>,
         owner_waker: MultiWaker,
+    ) {
+        self.start_with_resolver(
+            request_id,
+            pending,
+            target,
+            partition_override,
+            move |partition, target, completion| match DnsResolverService::shared() {
+                Ok(service) => service.resolve(partition, target, move |result| {
+                    completion(result);
+                    let _ = owner_waker.wakeup();
+                }),
+                Err(error) => {
+                    completion(Err(error));
+                    let _ = owner_waker.wakeup();
+                }
+            },
+        );
+    }
+
+    fn start_with_resolver(
+        &mut self,
+        request_id: I,
+        pending: P,
+        target: DnsTarget,
+        partition_override: Option<DnsCachePartition>,
+        resolve: impl FnOnce(
+            DnsCachePartition,
+            DnsTarget,
+            Box<dyn FnOnce(DnsLookupResult) + Send + 'static>,
+        ),
     ) {
         let previous = self.waiting.insert(request_id, pending);
         assert!(
@@ -143,20 +228,15 @@ where
             "curl owner DNS request identity is unique"
         );
 
+        let partition = partition_override.unwrap_or(self.partition);
         let completion_tx = self.completion_tx.clone();
-        match DnsResolverService::shared() {
-            Ok(service) => service.resolve(self.partition, target, move |result| {
+        resolve(
+            partition,
+            target,
+            Box::new(move |result| {
                 let _ = completion_tx.send(CurlDnsOwnerCompletion { request_id, result });
-                let _ = owner_waker.wakeup();
             }),
-            Err(error) => {
-                let _ = self.completion_tx.send(CurlDnsOwnerCompletion {
-                    request_id,
-                    result: Err(error),
-                });
-                let _ = owner_waker.wakeup();
-            }
-        }
+        );
     }
 
     pub(crate) fn claim(
@@ -331,5 +411,110 @@ mod tests {
             .try_claim_next()
             .expect("drain should skip stale completion and claim ready work");
         assert_eq!(ready.pending, "ready");
+    }
+
+    #[test]
+    fn default_residences_share_dns_cache_partition_while_isolated_stays_distinct() {
+        let first = CurlDnsOwnerResidence::<u64, ()>::default();
+        let second = CurlDnsOwnerResidence::<u64, ()>::default();
+        let isolated_a = CurlDnsOwnerResidence::<u64, ()>::with_isolated_partition();
+        let isolated_b = CurlDnsOwnerResidence::<u64, ()>::with_isolated_partition();
+
+        assert_eq!(first.partition(), second.partition());
+        assert_eq!(first.partition(), shared_dns_cache_partition());
+        assert_ne!(isolated_a.partition(), first.partition());
+        assert_ne!(isolated_b.partition(), first.partition());
+        assert_ne!(isolated_a.partition(), isolated_b.partition());
+    }
+
+    #[test]
+    fn shared_residences_reuse_cached_dns_while_explicit_partition_isolates_lookup() {
+        use std::collections::HashMap;
+
+        use parking_lot::Mutex;
+
+        let cache: Arc<Mutex<HashMap<(DnsCachePartition, DnsTarget), DnsLookupResult>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let upstream_lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let make_resolver = || {
+            let cache = Arc::clone(&cache);
+            let upstream_lookups = Arc::clone(&upstream_lookups);
+            move |partition: DnsCachePartition,
+                  target: DnsTarget,
+                  completion: Box<dyn FnOnce(DnsLookupResult) + Send + 'static>| {
+                let key = (partition, target);
+                let result = {
+                    let mut guard = cache.lock();
+                    guard
+                        .entry(key)
+                        .or_insert_with(|| {
+                            upstream_lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            test_result()
+                        })
+                        .clone()
+                };
+                completion(result);
+            }
+        };
+
+        let target = DnsTarget::new("shared-across-contexts.test", 443);
+
+        // Two separate default residences (e.g. two isolated BrowserContexts)
+        // hit the same shared DNS partition and trigger only 1 upstream lookup.
+        let mut context_a = CurlDnsOwnerResidence::<u64, &'static str>::default();
+        context_a.start_with_resolver(1, "ctx-a", target.clone(), None, make_resolver());
+        let ready_a = context_a
+            .try_claim_next()
+            .expect("first context lookup should complete");
+        assert_eq!(ready_a.pending, "ctx-a");
+        assert!(ready_a.result.is_ok());
+
+        let mut context_b = CurlDnsOwnerResidence::<u64, &'static str>::default();
+        context_b.start_with_resolver(2, "ctx-b", target.clone(), None, make_resolver());
+        let ready_b = context_b
+            .try_claim_next()
+            .expect("second context lookup should hit shared DNS cache");
+        assert_eq!(ready_b.pending, "ctx-b");
+        assert!(ready_b.result.is_ok());
+        assert_eq!(
+            upstream_lookups.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "second default residence should reuse the shared DNS cache partition"
+        );
+
+        // Explicit per-request partition override bypasses the shared partition.
+        let explicit_partition = DnsCachePartition::fresh();
+        let explicit_policy = CurlDnsResolution::resolve_origin_in_partition(
+            target.clone(),
+            Vec::new(),
+            explicit_partition,
+        );
+        let (override_target, override_partition) = explicit_policy
+            .target_and_partition()
+            .expect("explicit policy must retain target and partition");
+        assert_eq!(override_partition, Some(explicit_partition));
+        context_b.start_with_resolver(
+            3,
+            "explicit-isolated",
+            override_target,
+            override_partition,
+            make_resolver(),
+        );
+        assert!(context_b.try_claim_next().is_some());
+        assert_eq!(
+            upstream_lookups.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "explicit partition override must stay isolated from the shared DNS cache"
+        );
+
+        // Explicit isolated residence also uses its own partition.
+        let mut isolated = CurlDnsOwnerResidence::<u64, &'static str>::with_isolated_partition();
+        isolated.start_with_resolver(4, "isolated-residence", target, None, make_resolver());
+        assert!(isolated.try_claim_next().is_some());
+        assert_eq!(
+            upstream_lookups.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "explicitly isolated residence must not share the default DNS cache"
+        );
     }
 }

@@ -559,7 +559,7 @@ impl NavigationEngine {
             layout_policy,
         } = config;
         let resource_runtime = browser_context_access
-            .current_browser_resource_runtime()
+            .current_browser_resource_runtime_if_initialized()
             .map_err(|error| anyhow!("browser context resource owner unavailable: {error}"))?;
         let js_runtime =
             JsRuntime::initialize_with_browser_context_owner_access(&browser_context_access)?;
@@ -581,7 +581,7 @@ impl NavigationEngine {
             ),
             layout_policy,
             js_runtime,
-            resource_runtime: Some(resource_runtime),
+            resource_runtime,
             browser_context_access,
             document_activity: Default::default(),
             standalone_lifetime_owner,
@@ -621,7 +621,7 @@ impl NavigationEngine {
             .configure_layout_policy(layout_policy)?;
         let resource_runtime = renderer_owner_source
             .browser_context_access
-            .current_browser_resource_runtime()
+            .current_browser_resource_runtime_if_initialized()
             .map_err(|error| anyhow!("browser context resource owner unavailable: {error}"))?;
         Ok(Self {
             fetch_config,
@@ -632,7 +632,7 @@ impl NavigationEngine {
             ),
             layout_policy,
             js_runtime: renderer_owner_source.js_runtime.clone(),
-            resource_runtime: Some(resource_runtime),
+            resource_runtime,
             browser_context_access: renderer_owner_source.browser_context_access.clone(),
             document_activity: Default::default(),
             standalone_lifetime_owner: renderer_owner_source.standalone_lifetime_owner.clone(),
@@ -744,18 +744,25 @@ impl NavigationEngine {
     ) -> Result<BrowserResourceRuntime> {
         let current_runtime = self
             .browser_context_access
-            .current_browser_resource_runtime()
+            .current_browser_resource_runtime_if_initialized()
             .map_err(|error| anyhow!("browser context resource owner unavailable: {error}"))?;
-        if self
-            .resource_runtime
-            .as_ref()
-            .is_none_or(|cached| !cached.shares_state_with(&current_runtime))
-        {
-            // An ambient NavigationEngine cache is not a Document lease. Once
-            // another wrapper replaces the context binding, its next request
-            // must converge on that current runtime instead of reviving a
-            // retired backend merely because the cookie-store Arc matches.
-            self.resource_runtime = Some(current_runtime);
+        match current_runtime {
+            Some(current_runtime) => {
+                if self
+                    .resource_runtime
+                    .as_ref()
+                    .is_none_or(|cached| !cached.shares_state_with(&current_runtime))
+                {
+                    // An ambient NavigationEngine cache is not a Document lease. Once
+                    // another wrapper replaces the context binding, its next request
+                    // must converge on that current runtime instead of reviving a
+                    // retired backend merely because the cookie-store Arc matches.
+                    self.resource_runtime = Some(current_runtime);
+                }
+            }
+            None => {
+                self.resource_runtime = None;
+            }
         }
         let should_rebuild = self.resource_runtime.as_ref().is_none_or(|runtime| {
             !Arc::ptr_eq(&runtime.cookie_store(), &cookie_store)
@@ -2750,6 +2757,146 @@ mod tests {
         assert_eq!(
             committed_client.browser_identity().user_agent(),
             "Moli/Target-A"
+        );
+    }
+
+    #[test]
+    fn browser_context_navigation_engine_builds_only_one_fetch_client() {
+        let mut browser_context_owner = RendererBrowserContextRuntime::new();
+        assert_eq!(
+            browser_context_owner.live_resource_runtime_owner_count_for_diagnostics(),
+            0
+        );
+        assert_eq!(
+            browser_context_owner.total_created_resource_runtime_owner_count_for_diagnostics(),
+            0
+        );
+
+        let mut fetch_config = FetchConfig::default();
+        fetch_config.set_user_agent("Moli/Single-FetchClient");
+        let runtime_config = NavigationRuntimeConfig::new(
+            fetch_config,
+            OptionalResourceFetchMask::NONE,
+            true,
+            LayoutPolicy::default(),
+        );
+
+        let mut first_engine =
+            NavigationEngine::new_with_runtime_config_and_browser_context_access(
+                runtime_config.clone(),
+                browser_context_owner.owner_access(),
+            )
+            .expect("page navigation engine should attach to deferred browser context");
+        assert!(
+            first_engine.resource_request_client().is_none(),
+            "attaching a NavigationEngine must not eagerly build a throwaway default FetchClient"
+        );
+        assert_eq!(
+            browser_context_owner.total_created_resource_runtime_owner_count_for_diagnostics(),
+            0
+        );
+
+        let cookie_store = new_shared_browser_cookie_store();
+        let first_client = first_engine
+            .ensure_resource_request_client(cookie_store.clone())
+            .expect("first ensure should build the real FetchClient");
+        assert_eq!(
+            browser_context_owner.live_resource_runtime_owner_count_for_diagnostics(),
+            1
+        );
+        assert_eq!(
+            browser_context_owner.total_created_resource_runtime_owner_count_for_diagnostics(),
+            1,
+            "browser context must construct only one FetchClient across init and first navigation"
+        );
+        assert_eq!(
+            first_client.browser_identity().user_agent(),
+            "Moli/Single-FetchClient"
+        );
+
+        // A second target engine sharing the same BrowserContext and config
+        // must reuse the exact same FetchClient without spawning another.
+        let mut second_engine =
+            NavigationEngine::new_with_runtime_config_and_browser_context_access(
+                runtime_config,
+                browser_context_owner.owner_access(),
+            )
+            .expect("second engine should attach cleanly");
+        let second_client = second_engine
+            .ensure_resource_request_client(cookie_store)
+            .expect("second target should reuse the initialized FetchClient");
+        assert!(second_client.shares_resource_runtime_with(&first_client));
+        assert_eq!(
+            browser_context_owner.total_created_resource_runtime_owner_count_for_diagnostics(),
+            1
+        );
+
+        drop(second_client);
+        drop(first_client);
+        drop(second_engine);
+        drop(first_engine);
+        browser_context_owner.shutdown_and_join();
+        assert_eq!(
+            browser_context_owner.live_resource_runtime_owner_count_for_diagnostics(),
+            0
+        );
+    }
+
+    #[test]
+    fn deferred_browser_context_lazily_materializes_on_direct_access_and_rejects_after_shutdown() {
+        let mut owner = RendererBrowserContextRuntime::new();
+        let access = owner.owner_access();
+
+        assert_eq!(owner.live_resource_runtime_owner_count_for_diagnostics(), 0);
+        assert_eq!(
+            owner.total_created_resource_runtime_owner_count_for_diagnostics(),
+            0
+        );
+        assert!(owner.browser_resource_runtime_if_initialized().is_none());
+
+        // Direct current_browser_resource_runtime() / browser_resource_runtime()
+        // lazily materializes a single owned default FetchClient and reuses it.
+        let direct = access
+            .current_browser_resource_runtime()
+            .expect("direct access should lazily initialize default resource runtime");
+        assert_eq!(owner.live_resource_runtime_owner_count_for_diagnostics(), 1);
+        assert_eq!(
+            owner.total_created_resource_runtime_owner_count_for_diagnostics(),
+            1
+        );
+        assert!(owner.browser_resource_runtime().shares_state_with(&direct));
+        assert_eq!(
+            owner.total_created_resource_runtime_owner_count_for_diagnostics(),
+            1
+        );
+
+        drop(direct);
+        owner.shutdown_and_join();
+        assert_eq!(owner.live_resource_runtime_owner_count_for_diagnostics(), 0);
+        assert!(
+            access
+                .current_browser_resource_runtime_if_initialized()
+                .is_err(),
+            "terminal owner root must reject deferred lookup"
+        );
+        assert!(
+            access.current_browser_resource_runtime().is_err(),
+            "terminal owner root must reject direct lookup"
+        );
+
+        // Shutting down a never-initialized deferred context must also cleanly
+        // reject subsequent lookups without spawning any FetchClient.
+        let mut unused_owner = RendererBrowserContextRuntime::new();
+        let unused_access = unused_owner.owner_access();
+        unused_owner.shutdown_and_join();
+        assert_eq!(
+            unused_owner.total_created_resource_runtime_owner_count_for_diagnostics(),
+            0
+        );
+        assert!(
+            unused_access
+                .current_browser_resource_runtime_if_initialized()
+                .is_err()
         );
     }
 }

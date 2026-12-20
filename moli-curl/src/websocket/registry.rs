@@ -18,6 +18,7 @@ use crate::{
     CurlDnsResolution, CurlTransferId, dns_adapter::CurlDnsOwnerResidence,
     runtime::diagnostics::Diagnostics,
 };
+use moli_dns_resolver::DnsCachePartition;
 
 struct Pending {
     id: CurlTransferId,
@@ -37,11 +38,22 @@ pub(crate) struct WebSocketRegistry {
 }
 
 impl WebSocketRegistry {
+    #[cfg(test)]
     pub(crate) fn new(submissions: crossbeam_channel::Receiver<Submission>) -> Self {
+        Self::new_with_dns_partition(
+            submissions,
+            crate::dns_adapter::shared_dns_cache_partition(),
+        )
+    }
+
+    pub(crate) fn new_with_dns_partition(
+        submissions: crossbeam_channel::Receiver<Submission>,
+        dns_cache_partition: DnsCachePartition,
+    ) -> Self {
         Self {
             submissions,
             sessions: HashMap::new(),
-            dns: CurlDnsOwnerResidence::default(),
+            dns: CurlDnsOwnerResidence::with_partition(dns_cache_partition),
             readiness: SocketReadiness::default(),
             receive: Vec::new(),
             closed: false,
@@ -111,8 +123,14 @@ impl WebSocketRegistry {
             deadline,
             io: submission.io,
         };
-        match pending.dns.target().cloned() {
-            Some(target) => self.dns.start(pending.id, pending, target, multi.waker()),
+        match pending.dns.target_and_partition() {
+            Some((target, partition_override)) => self.dns.start(
+                pending.id,
+                pending,
+                target,
+                partition_override,
+                multi.waker(),
+            ),
             None => self.start(pending, multi),
         }
     }

@@ -7,10 +7,14 @@ mod owner;
 #[cfg(test)]
 mod tests;
 
-use crate::{CurlHttpSender, CurlMultiCompletion, CurlMultiJob, websocket::CurlWebSocketConnector};
+use crate::{
+    CurlHttpSender, CurlMultiCompletion, CurlMultiJob, dns_adapter::shared_dns_cache_partition,
+    websocket::CurlWebSocketConnector,
+};
 use anyhow::{Context, Result};
 use crossbeam_channel::Receiver;
 use curl::easy::Handler;
+use moli_dns_resolver::DnsCachePartition;
 use parking_lot::Mutex;
 use std::{
     sync::{
@@ -47,6 +51,21 @@ impl<H: Handler + Send + 'static, C: Send + 'static> CurlMultiRuntime<H, C> {
     pub fn new(
         config: CurlMultiRuntimeConfig,
     ) -> Result<(Self, Receiver<CurlMultiCompletion<H, C>>)> {
+        Self::new_with_dns_cache_partition(config, shared_dns_cache_partition())
+    }
+
+    /// Creates a curl multi runtime with its own isolated DNS cache partition.
+    pub fn new_with_isolated_dns_cache(
+        config: CurlMultiRuntimeConfig,
+    ) -> Result<(Self, Receiver<CurlMultiCompletion<H, C>>)> {
+        Self::new_with_dns_cache_partition(config, DnsCachePartition::fresh())
+    }
+
+    /// Creates a curl multi runtime bound to an explicit DNS cache partition.
+    pub fn new_with_dns_cache_partition(
+        config: CurlMultiRuntimeConfig,
+        dns_cache_partition: DnsCachePartition,
+    ) -> Result<(Self, Receiver<CurlMultiCompletion<H, C>>)> {
         config.validate()?;
         let (command_tx, command_rx) = crossbeam_channel::unbounded();
         let (completion_tx, completion_rx) = crossbeam_channel::unbounded();
@@ -64,6 +83,7 @@ impl<H: Handler + Send + 'static, C: Send + 'static> CurlMultiRuntime<H, C> {
             .spawn(move || {
                 CurlRuntimeOwner::run(
                     config,
+                    dns_cache_partition,
                     command_rx,
                     completion_tx,
                     waker_tx,

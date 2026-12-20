@@ -20,6 +20,7 @@ use curl::{
     easy::Handler,
     multi::{Message, Multi},
 };
+use moli_dns_resolver::DnsCachePartition;
 use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroUsize,
@@ -38,19 +39,37 @@ pub(crate) struct HttpRegistry<H: Handler, C> {
 }
 
 impl<H: Handler, C> HttpRegistry<H, C> {
+    #[cfg(test)]
     pub(crate) fn new(
         config: CurlMultiRuntimeConfig,
         completion_tx: Sender<CurlMultiCompletion<H, C>>,
+    ) -> Self {
+        Self::new_with_dns_partition(
+            config,
+            completion_tx,
+            crate::dns_adapter::shared_dns_cache_partition(),
+        )
+    }
+
+    pub(crate) fn new_with_dns_partition(
+        config: CurlMultiRuntimeConfig,
+        completion_tx: Sender<CurlMultiCompletion<H, C>>,
+        dns_cache_partition: DnsCachePartition,
     ) -> Self {
         Self {
             config,
             completion_tx,
             closed: false,
             pending: VecDeque::new(),
-            dns: CurlDnsOwnerResidence::default(),
+            dns: CurlDnsOwnerResidence::with_partition(dns_cache_partition),
             active: HashMap::new(),
             share: CurlShare::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dns_partition(&self) -> DnsCachePartition {
+        self.dns.partition()
     }
 
     pub(crate) fn has_active(&self) -> bool {
@@ -208,11 +227,15 @@ impl<H: Handler, C> HttpRegistry<H, C> {
                 .pending
                 .remove(index)
                 .expect("pending curl job index should exist");
-            let dns_target = pending.job.dns_resolution.target().cloned();
-            match dns_target {
-                Some(target) => self
-                    .dns
-                    .start(pending.transfer_id, pending, target, multi.waker()),
+            let dns_request = pending.job.dns_resolution.target_and_partition();
+            match dns_request {
+                Some((target, partition_override)) => self.dns.start(
+                    pending.transfer_id,
+                    pending,
+                    target,
+                    partition_override,
+                    multi.waker(),
+                ),
                 None => self.start_job(multi, pending),
             }
         }
@@ -639,5 +662,24 @@ mod tests {
             curl_timeout_for_deadline(now + Duration::from_millis(1), now),
             Some(Duration::from_millis(1))
         );
+    }
+
+    #[test]
+    fn default_http_registries_share_dns_partition_unless_explicitly_isolated() {
+        let (tx_a, _) = crossbeam_channel::unbounded();
+        let (tx_b, _) = crossbeam_channel::unbounded();
+        let (tx_c, _) = crossbeam_channel::unbounded();
+        let first =
+            HttpRegistry::<TestHandler, String>::new(CurlMultiRuntimeConfig::default(), tx_a);
+        let second =
+            HttpRegistry::<TestHandler, String>::new(CurlMultiRuntimeConfig::default(), tx_b);
+        let isolated = HttpRegistry::<TestHandler, String>::new_with_dns_partition(
+            CurlMultiRuntimeConfig::default(),
+            tx_c,
+            DnsCachePartition::fresh(),
+        );
+
+        assert_eq!(first.dns_partition(), second.dns_partition());
+        assert_ne!(first.dns_partition(), isolated.dns_partition());
     }
 }
