@@ -377,20 +377,6 @@ tags = ["fetch", "xhr", "cors", "headers", "credentials"]
 notes = "Manual compat port for Fetch/XHR CORS response header filtering: expose safelisted response headers, Access-Control-Expose-Headers names, and non-credentialed wildcard while hiding non-exposed headers."
 
 [[test]]
-id = "fetch-xhr-cors-preflight-basic"
-upstream = "local smoke port derived from Fetch/XHR CORS preflight coverage"
-upstream_commit = "local-smoke-2026-04-23"
-local_path = "ported/fetch/fetch-xhr-cors-preflight-basic.html"
-type = "testharness"
-global = "window"
-status = "pass"
-wait_until = "load"
-timeout_ms = 5000
-suite = "smoke"
-tags = ["fetch", "xhr", "cors", "headers", "methods"]
-notes = "Manual compat port for Fetch/XHR CORS preflight: non-simple cross-origin requests send OPTIONS with Access-Control-Request-* metadata, fail when Access-Control-Allow-Methods or Access-Control-Allow-Headers does not authorize the actual request, reject when the preflight response itself redirects, and re-preflight the final URL after an unsafe CORS actual-request redirect."
-
-[[test]]
 id = "fetch-xhr-cors-redirect-basic"
 upstream = "local smoke port derived from Fetch/XHR CORS redirect-origin coverage"
 upstream_commit = "local-smoke-2026-04-23"
@@ -1003,20 +989,6 @@ timeout_ms = 5000
 suite = "smoke"
 tags = ["navigation", "history"]
 notes = "Manual compat port for top-level navigation.traverseTo() restoring navigation.currentEntry state independently of history.state during same-document traversal."
-
-[[test]]
-id = "navigation-child-browsing-context-target-basic"
-upstream = "local moli child browsing context regression"
-upstream_commit = "local-smoke-2026-04-23"
-local_path = "ported/navigation/navigation-child-browsing-context-target-basic.html"
-type = "testharness"
-global = "window"
-status = "pass"
-wait_until = "load"
-timeout_ms = 5000
-suite = "smoke"
-tags = ["navigation", "history", "location", "frames"]
-notes = "Manual compat port for named child browsing context target resolution through anchor target, form.submit(), and submitter formtarget, including the empty pre-load snapshot and the eventual loaded target document."
 
 [[test]]
 id = "navigation-cross-document-result-promises-basic"

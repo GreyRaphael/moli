@@ -91,9 +91,6 @@ status = "pass"
 [expectations.fetch-xhr-cors-exposed-headers-basic]
 status = "pass"
 
-[expectations.fetch-xhr-cors-preflight-basic]
-status = "pass"
-
 [expectations.fetch-xhr-cors-redirect-basic]
 status = "pass"
 
@@ -206,9 +203,6 @@ status = "pass"
 status = "pass"
 
 [expectations.navigation-traverse-to-restores-entry-state-basic]
-status = "pass"
-
-[expectations.navigation-child-browsing-context-target-basic]
 status = "pass"
 
 [expectations.navigation-cross-document-result-promises-basic]

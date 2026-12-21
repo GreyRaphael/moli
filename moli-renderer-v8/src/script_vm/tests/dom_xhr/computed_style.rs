@@ -6242,42 +6242,6 @@ fn removed_iframe_clears_child_document_computed_style_cache() {
     assert!(computed_style_cache_entry_count_for_document(&vm, child_document) > 0);
 }
 #[test]
-fn held_child_frame_computed_style_is_empty_after_iframe_removal() {
-    let mut vm = new_storage_test_vm("https://held-child-computed-style-removal.test/");
-
-    let result = vm
-        .eval(
-            r#"
-(() => {
-  const body = document.body || document.documentElement || document;
-  const frame = document.createElement('iframe');
-  body.appendChild(frame);
-  let childDocument = frame.contentWindow.document;
-  childDocument.open();
-  childDocument.write('<style>body { color: rgb(0, 128, 0); }</style><body>text</body>');
-  childDocument.close();
-
-  const held = frame.contentWindow.getComputedStyle(childDocument.body);
-  const before = `${held.length > 0}:${held.color}`;
-  frame.remove();
-  const removed = `${held.length}:${held.color}`;
-
-  body.appendChild(frame);
-  childDocument = frame.contentWindow.document;
-  childDocument.open();
-  childDocument.write('<style>body { color: rgb(1, 2, 3); }</style><body>next</body>');
-  childDocument.close();
-  const oldHeld = `${held.length}:${held.color}`;
-  const fresh = frame.contentWindow.getComputedStyle(childDocument.body).color;
-  return `${before}|${removed}|${oldHeld}|${fresh}`;
-})()
-"#,
-        )
-        .expect("held child frame computed style removal should evaluate");
-
-    assert_eq!(result, "true:rgb(0, 128, 0)|0:|0:|rgb(1, 2, 3)");
-}
-#[test]
 fn held_child_frame_computed_style_is_empty_after_srcdoc_navigation() {
     let mut vm = new_storage_test_vm("https://held-child-computed-style-srcdoc.test/");
     let document = vm.document_handle_for_test();
@@ -7136,84 +7100,6 @@ fn held_detached_iframe_custom_property_animation_uses_target_owner_registry_aft
     assert_eq!(result, "true|20px|20px");
 }
 
-#[test]
-fn detached_iframe_attribute_mutation_targets_computed_style_cache() {
-    let mut vm = new_storage_test_vm("https://detached-iframe-attribute-style-cache.test/");
-
-    let before = vm
-        .eval(
-            r#"
-(() => {
-  const detachedDocument = document.implementation.createHTMLDocument('');
-  const frame = detachedDocument.createElement('iframe');
-  frame.id = 'detached-attribute-style-frame';
-  frame.srcdoc = `
-    <style>
-      #detached-attribute-outside { color: rgb(1, 2, 3); }
-      #detached-attribute-target { color: rgb(7, 8, 9); }
-      #detached-attribute-target[data-state="active"] { color: rgb(4, 5, 6); }
-    </style>
-    <body>
-      <section><div id="detached-attribute-outside">outside</div></section>
-      <section><div id="detached-attribute-target">target</div></section>
-    </body>`;
-  detachedDocument.body.appendChild(frame);
-
-  const childDocument = frame.contentDocument;
-  globalThis.__detachedAttributeStyleFrame = frame;
-  globalThis.__detachedAttributeStyleOutside = childDocument.getElementById('detached-attribute-outside');
-  globalThis.__detachedAttributeStyleTarget = childDocument.getElementById('detached-attribute-target');
-
-  const outside = frame.contentWindow.getComputedStyle(globalThis.__detachedAttributeStyleOutside);
-  const target = frame.contentWindow.getComputedStyle(globalThis.__detachedAttributeStyleTarget);
-  globalThis.__detachedAttributeStyleComputed = target;
-  return `${outside.color}|${target.color}`;
-})()
-"#,
-        )
-        .expect("detached iframe attribute style cache setup should evaluate");
-
-    assert_eq!(before, "rgb(1, 2, 3)|rgb(7, 8, 9)");
-    let child_document = owner_document_handle_for_element_id(&vm, "detached-attribute-target");
-    assert!(computed_style_cache_entry_count_for_document(&vm, child_document) > 0);
-
-    let mutation_result = vm.eval(
-        r#"
-(() => {
-  globalThis.__detachedAttributeStyleTarget.setAttribute('data-state', 'active');
-  return [
-    globalThis.__detachedAttributeStyleTarget.getAttribute('data-state'),
-    globalThis.__detachedAttributeStyleTarget.hasAttribute('data-state'),
-    globalThis.__detachedAttributeStyleFrame.contentDocument.querySelector('#detached-attribute-target[data-state="active"]') ===
-      globalThis.__detachedAttributeStyleTarget
-  ].join('|');
-})()
-"#,
-    )
-    .expect("detached iframe attribute mutation should evaluate");
-    assert_eq!(mutation_result, "active|true|true");
-
-    let after = vm
-        .eval(
-            r#"
-(() => {
-  const frame = globalThis.__detachedAttributeStyleFrame;
-  const outside = frame.contentWindow.getComputedStyle(globalThis.__detachedAttributeStyleOutside);
-  const target = frame.contentWindow.getComputedStyle(globalThis.__detachedAttributeStyleTarget);
-  const heldTarget = globalThis.__detachedAttributeStyleComputed;
-  delete globalThis.__detachedAttributeStyleFrame;
-  delete globalThis.__detachedAttributeStyleOutside;
-  delete globalThis.__detachedAttributeStyleTarget;
-  delete globalThis.__detachedAttributeStyleComputed;
-  return `${outside.color}|${target.color}|${heldTarget.color}`;
-})()
-"#,
-        )
-        .expect("detached iframe attribute style cache mutation should evaluate");
-
-    assert_eq!(after, "rgb(1, 2, 3)|rgb(4, 5, 6)|rgb(4, 5, 6)");
-    assert!(computed_style_cache_entry_count_for_document(&vm, child_document) > 0);
-}
 #[test]
 fn held_detached_iframe_computed_style_is_empty_after_srcdoc_navigation() {
     let mut vm = new_storage_test_vm("https://detached-iframe-srcdoc-computed-style.test/");

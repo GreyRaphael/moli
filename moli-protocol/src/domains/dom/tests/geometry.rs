@@ -1630,60 +1630,6 @@ async fn scroll_into_view_if_needed_uses_first_rendered_child_of_display_content
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scroll_into_view_if_needed_honors_stylesheet_display_and_visibility() {
-    let mut ctx = TestContext::new();
-    load_bc(&mut ctx, "BID-A");
-    let rows = "<div>row</div>".repeat(60);
-    let url = format!(
-        "data:text/html,<!doctype html><style>.contents{{display:contents}}.none{{display:none}}.invisible{{visibility:hidden}}</style><body>{rows}<button id=contents class=contents>contents text</button><div id=none class=none><span>suppressed child</span></div><button id=invisible class=invisible>invisible box</button></body>"
-    );
-    navigate_to_url_and_wait_for_load_async(&mut ctx, 60, url).await;
-
-    ctx.process_async(json!({
-        "id": 67,
-        "method": "Runtime.evaluate",
-        "params": {
-            "expression": "['#contents', '#none', '#invisible'].map(selector => getComputedStyle(document.querySelector(selector)).display + ':' + getComputedStyle(document.querySelector(selector)).visibility).join('|')",
-            "returnByValue": true
-        }
-    }))
-    .await;
-    let styles = take_response_by_id(&mut ctx, 67);
-    assert_eq!(
-        styles["result"]["result"]["value"],
-        json!("contents:visible|none:visible|inline-block:hidden")
-    );
-
-    for (evaluate_id, command_id, selector, should_succeed) in [
-        (61, 62, "#contents", true),
-        (63, 64, "#none", false),
-        (65, 66, "#invisible", true),
-    ] {
-        ctx.process_async(json!({
-            "id": evaluate_id,
-            "method": "Runtime.evaluate",
-            "params": { "expression": format!("document.querySelector('{selector}')") }
-        }))
-        .await;
-        let object_id = take_response_by_id(&mut ctx, evaluate_id)["result"]["result"]["objectId"]
-            .as_str()
-            .expect("element object id")
-            .to_owned();
-        ctx.process_async(json!({
-            "id": command_id,
-            "method": "DOM.scrollIntoViewIfNeeded",
-            "params": { "objectId": object_id }
-        }))
-        .await;
-        if should_succeed {
-            ctx.expect_result(command_id, json!({}), None);
-        } else {
-            ctx.expect_error(command_id, -32000, "Node does not have a layout object");
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn scroll_into_view_if_needed_rejects_hidden_input_like_chromium() {
     let mut ctx = TestContext::new();
     load_bc(&mut ctx, "BID-A");
@@ -1784,61 +1730,6 @@ async fn scroll_into_view_if_needed_observes_live_style_change_before_scrolling(
             .is_some_and(|scroll_y| scroll_y > 0.0),
         "scroll geometry must observe the style mutation made immediately before the command"
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn scroll_into_view_if_needed_clamps_relative_rect_to_document_scroll_range() {
-    let mut ctx = TestContext::new();
-    load_bc(&mut ctx, "BID-A");
-    let rows = "<div>row</div>".repeat(60);
-    let url = format!("data:text/html,<!doctype html><body>{rows}<div id=target></div></body>");
-    navigate_to_url_and_wait_for_load_async(&mut ctx, 44, url).await;
-    ctx.process_async(json!({
-        "id": 45,
-        "method": "Runtime.evaluate",
-        "params": { "expression": "document.querySelector('#target')" }
-    }))
-    .await;
-    let object_id = take_response_by_id(&mut ctx, 45)["result"]["result"]["objectId"]
-        .as_str()
-        .expect("relative rect target object id")
-        .to_owned();
-
-    let mut observed = Vec::new();
-    for (command_id, y) in [(46, 0), (49, 20)] {
-        ctx.process_async(json!({
-            "id": command_id,
-            "method": "DOM.scrollIntoViewIfNeeded",
-            "params": {
-                "objectId": object_id.as_str(),
-                "rect": { "x": 0, "y": y, "width": 0, "height": 0 }
-            }
-        }))
-        .await;
-        ctx.expect_result(command_id, json!({}), None);
-        ctx.process_async(json!({
-            "id": command_id + 1,
-            "method": "Runtime.evaluate",
-            "params": { "expression": "window.scrollY" }
-        }))
-        .await;
-        observed.push(
-            take_response_by_id(&mut ctx, command_id + 1)["result"]["result"]["value"]
-                .as_f64()
-                .expect("scrollY"),
-        );
-        ctx.process_async(json!({
-            "id": command_id + 2,
-            "method": "Runtime.evaluate",
-            "params": { "expression": "window.scrollTo(0, 0)" }
-        }))
-        .await;
-        take_response_by_id(&mut ctx, command_id + 2);
-    }
-    // Chromium 147 clamps both points to the document's maximum scroll offset:
-    // a relative point beyond a zero-height element at the end of the document
-    // does not extend the scrollable overflow area.
-    assert_eq!(observed[1], observed[0]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

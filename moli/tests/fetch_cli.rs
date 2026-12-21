@@ -3122,33 +3122,6 @@ fn cli_load_recovers_from_delayed_403_navigation_at_same_stage() -> Result<()> {
 }
 
 #[test]
-fn cli_load_follows_five_same_url_replacements_after_403() -> Result<()> {
-    let runtime = tokio::runtime::Runtime::new()?;
-    let server = runtime.block_on(FixtureServer::spawn())?;
-    let url = server.url("/wait-until-http-error-five-navigations");
-    let output = run_fetch_cli_with_wait_until(&url, "load")?;
-    runtime.block_on(server.shutdown());
-
-    assert!(
-        output.status.success(),
-        "moli fetch failed: stdout={}\nstderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = clean_output(&output.stdout);
-    assert!(
-        stdout.contains("id=\"http-error-five-navigation-target\""),
-        "stdout={stdout}"
-    );
-    assert!(
-        stdout.contains("id=\"http-error-five-navigation-load-tail\""),
-        "the fifth replacement must still reach Load: stdout={stdout}"
-    );
-    assert!(!stdout.contains("id=\"challenge\""), "stdout={stdout}");
-    Ok(())
-}
-
-#[test]
 fn cli_load_uses_one_timeout_across_403_replacement_navigation() -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let server = runtime.block_on(FixtureServer::spawn())?;

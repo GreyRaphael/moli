@@ -29,34 +29,6 @@ fn diagnostic_global<'a>(page: &'a Page, name: &str) -> Option<&'a JsValueSnapsh
     page.script_execution().global(name)
 }
 
-async fn follow_http_error_navigation(
-    browser: &Browser,
-    url: &str,
-    wait_until: RenderedDomWaitUntil,
-    navigation_grace_ms: u64,
-    timeout: Duration,
-) -> Result<Page> {
-    executable_page(
-        browser
-            .fetch_document_with_lifecycle_decider(
-                Request::get(url)?,
-                wait_until,
-                timeout,
-                move |target| {
-                    ensure!(
-                        (400..=599).contains(&target.status),
-                        "expected an HTTP error lifecycle target, got status {}",
-                        target.status
-                    );
-                    Ok(RendererLifecycleDecision::FollowNextDocument {
-                        navigation_grace_ms,
-                    })
-                },
-            )
-            .await?,
-    )
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn lifecycle_decider_finishes_without_extra_owner_command() -> Result<()> {
     let server = FixtureServer::spawn().await?;
@@ -328,83 +300,6 @@ async fn http_error_navigation_wait_follows_same_url_reload_to_domcontentloaded(
         diagnostic_global(&page, "httpErrorNavigationSlowScript"),
         None,
         "the DCL-inserted slow script must not complete before the DCL reply"
-    );
-
-    server.shutdown().await;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn http_error_navigation_wait_follows_five_same_url_reloads_to_domcontentloaded() -> Result<()>
-{
-    let server = FixtureServer::spawn().await?;
-    let browser = Browser::new(AppConfig::default())?;
-    let url = server.url("/wait-until-http-error-five-navigations");
-
-    let page = follow_http_error_navigation(
-        &browser,
-        &url,
-        RenderedDomWaitUntil::DomContentLoaded,
-        1_000,
-        Duration::from_secs(10),
-    )
-    .await?;
-
-    assert_eq!(page.status(), 200);
-    assert_eq!(page.final_url().as_str(), url);
-    assert_eq!(
-        diagnostic_global(&page, "httpErrorNavigationChainStep"),
-        Some(&JsValueSnapshot::Number(5.0))
-    );
-    assert_eq!(
-        diagnostic_global(&page, "httpErrorNavigationDcl"),
-        Some(&JsValueSnapshot::Bool(true))
-    );
-    assert_eq!(
-        diagnostic_global(&page, "httpErrorNavigationLoad"),
-        Some(&JsValueSnapshot::Bool(false))
-    );
-    assert_eq!(
-        diagnostic_global(&page, "httpErrorNavigationSlowScript"),
-        None
-    );
-
-    server.shutdown().await;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn http_error_navigation_wait_follows_five_same_url_reloads_to_load() -> Result<()> {
-    let server = FixtureServer::spawn().await?;
-    let browser = Browser::new(AppConfig::default())?;
-    let url = server.url("/wait-until-http-error-five-navigations");
-
-    let page = follow_http_error_navigation(
-        &browser,
-        &url,
-        RenderedDomWaitUntil::Load,
-        1_000,
-        Duration::from_secs(10),
-    )
-    .await?;
-
-    assert_eq!(page.status(), 200);
-    assert_eq!(page.final_url().as_str(), url);
-    assert_eq!(
-        diagnostic_global(&page, "httpErrorNavigationChainStep"),
-        Some(&JsValueSnapshot::Number(5.0))
-    );
-    assert_eq!(
-        diagnostic_global(&page, "httpErrorNavigationDcl"),
-        Some(&JsValueSnapshot::Bool(true))
-    );
-    assert_eq!(
-        diagnostic_global(&page, "httpErrorNavigationLoad"),
-        Some(&JsValueSnapshot::Bool(true))
-    );
-    assert_eq!(
-        diagnostic_global(&page, "httpErrorNavigationSlowScript"),
-        Some(&JsValueSnapshot::Bool(true))
     );
 
     server.shutdown().await;

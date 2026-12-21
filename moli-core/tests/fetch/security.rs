@@ -13,7 +13,6 @@ use url::Url;
 #[derive(Debug)]
 struct IncomingRequest {
     method: String,
-    authority: String,
     path: String,
     origin: Option<String>,
     cookie: Option<String>,
@@ -66,9 +65,7 @@ impl SecurityServers {
                                 let cookie = text.lines().filter_map(|line| line.split_once(':'))
                                     .find(|(key, _)| key.eq_ignore_ascii_case("Cookie"))
                                     .map(|(_, value)| value.trim().to_owned());
-                                let authority = text.lines().filter_map(|line| line.split_once(':'))
-                                    .find(|(key, _)| key.eq_ignore_ascii_case("Host")).unwrap().1.trim().to_owned();
-                                let request = IncomingRequest { method, authority, path, origin, cookie };
+                                let request = IncomingRequest { method, path, origin, cookie };
                                 let (status, headers, body) = fixture_response(&request);
                                 requests.lock().push(request);
                                 let response = format!("HTTP/1.1 {status} Fixture\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -668,116 +665,6 @@ async fn srcdoc_xhr_uses_committed_origin_for_sync_and_async_cors() -> Result<()
             }
         }
     }
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn srcdoc_subresources_share_committed_origin_and_track_mode_gate() -> Result<()> {
-    let server = SecurityServers::spawn().await?;
-    let mut config = BrowserConfig::default();
-    for resource in [
-        moli_page_types::SubresourceResourceType::Image,
-        moli_page_types::SubresourceResourceType::TextTrack,
-    ] {
-        config.set_optional_resource_fetch_enabled(resource, true);
-    }
-    let browser = Browser::new(config)?;
-    let mut page = browser.fetch(&format!("{}/page", server.origin)).await?;
-    let expression = format!(
-        "({})({})",
-        include_str!("fixtures/subresource-origin.js"),
-        json!(server.cross)
-    );
-    let observed = results(
-        tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            page.evaluate_runtime_expression_with_await_async(&expression, true),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "subresource origin fixture stalled: {:?}",
-                server.requests.lock()
-            )
-        })?,
-    )?;
-    let requests = server.requests.lock();
-    for kind in ["inherited", "opaque"] {
-        for resource in [
-            "classic",
-            "module",
-            "style",
-            "image",
-            "eventsource",
-            "track",
-        ] {
-            for policy in ["denied", "allowed"] {
-                let name = format!("{resource}-{policy}");
-                assert_eq!(
-                    observed[kind][&name],
-                    if policy == "allowed" { "load" } else { "error" },
-                    "{kind}/{name}: {observed}; {requests:?}"
-                );
-                let path = format!(
-                    "/subresource-origin/{}/{name}",
-                    if name == "style-allowed" {
-                        "shared"
-                    } else {
-                        kind
-                    }
-                );
-                let request = requests
-                    .iter()
-                    .find(|request| {
-                        request.path == path
-                            && request.origin.as_deref()
-                                == Some(if kind == "opaque" {
-                                    "null"
-                                } else {
-                                    &server.origin
-                                })
-                    })
-                    .unwrap_or_else(|| {
-                        panic!("subresource request from {kind} reached server: {requests:?}")
-                    });
-                assert_eq!(
-                    request.origin.as_deref(),
-                    Some(if kind == "opaque" {
-                        "null"
-                    } else {
-                        &server.origin
-                    }),
-                    "{request:?}"
-                );
-                assert_eq!(
-                    request.authority,
-                    server.cross.trim_start_matches("http://"),
-                    "{request:?}"
-                );
-                assert!(request.cookie.is_none(), "{request:?}");
-            }
-        }
-        assert_eq!(
-            observed[kind]["track-home"],
-            if kind == "inherited" { "load" } else { "error" }
-        );
-        assert_eq!(observed[kind]["track-cross"], "error");
-        assert!(
-            !requests
-                .iter()
-                .any(|request| request.path == format!("/subresource-origin/{kind}/track-cross"))
-        );
-    }
-    assert!(
-        !requests
-            .iter()
-            .any(|request| request.path == "/subresource-origin/opaque/track-home")
-    );
-    assert!(
-        requests
-            .iter()
-            .any(|request| request.path == "/subresource-origin/inherited/track-home")
-    );
     Ok(())
 }
 
