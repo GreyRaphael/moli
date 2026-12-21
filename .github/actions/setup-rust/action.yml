@@ -11,7 +11,7 @@ inputs:
     required: false
     default: ""
   install-native-deps:
-    description: Install Linux native build dependencies (cmake, libclang-dev).
+    description: Install Linux native build dependencies (cmake, libclang-dev, libfontconfig1-dev, pkg-config).
     required: false
     default: "false"
   cache:
@@ -33,10 +33,10 @@ runs:
         set -euo pipefail
         if command -v sudo >/dev/null 2>&1; then
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends cmake libclang-dev
+          sudo apt-get install --yes --no-install-recommends cmake libclang-dev libfontconfig1-dev pkg-config
         else
           apt-get update
-          apt-get install --yes --no-install-recommends cmake libclang-dev
+          apt-get install --yes --no-install-recommends cmake libclang-dev libfontconfig1-dev pkg-config
         fi
 
     - name: Install Rust toolchain (Unix)

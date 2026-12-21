@@ -102,22 +102,10 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   build-linux:
-    name: Build Linux ${{ matrix.arch }}
+    name: Build Linux x86_64
     needs: validate
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            artifact: release-linux-x86_64
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            artifact: release-linux-aarch64
     # Keep Debian 12 (glibc 2.36) for publicly distributed Linux release archives.
     container: rust:1.96.1-bookworm
     steps:
@@ -136,13 +124,13 @@ jobs:
       - name: Restore Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: release-${{ matrix.target }}
+          shared-key: release-x86_64-unknown-linux-gnu
 
       - name: Build and package
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-          EXPECTED_TARGET: ${{ matrix.target }}
+          EXPECTED_TARGET: x86_64-unknown-linux-gnu
         run: >-
           python3 scripts/release.py
           --version "$RELEASE_VERSION"
@@ -151,7 +139,7 @@ jobs:
       - name: Upload Linux artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ${{ matrix.artifact }}
+          name: release-linux-x86_64
           path: dist/
           if-no-files-found: error
           compression-level: 0
@@ -159,22 +147,10 @@ jobs:
           retention-days: 7
 
   build-macos:
-    name: Build macOS ${{ matrix.arch }}
+    name: Build macOS aarch64
     needs: validate
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
     timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
-            artifact: release-macos-x86_64
-          - arch: aarch64
-            runner: macos-15
-            target: aarch64-apple-darwin
-            artifact: release-macos-aarch64
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
@@ -188,13 +164,13 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           cache: "true"
-          cache-key: release-${{ matrix.target }}
+          cache-key: release-aarch64-apple-darwin
 
       - name: Build and package
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-          EXPECTED_TARGET: ${{ matrix.target }}
+          EXPECTED_TARGET: aarch64-apple-darwin
         run: >-
           python3 scripts/release.py
           --version "$RELEASE_VERSION"
@@ -203,7 +179,7 @@ jobs:
       - name: Upload macOS artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ${{ matrix.artifact }}
+          name: release-macos-aarch64
           path: dist/
           if-no-files-found: error
           compression-level: 0
@@ -211,22 +187,10 @@ jobs:
           retention-days: 7
 
   build-windows:
-    name: Build Windows ${{ matrix.arch }}
+    name: Build Windows x86_64
     needs: validate
-    runs-on: ${{ matrix.runner }}
+    runs-on: windows-2025
     timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: windows-2025
-            target: x86_64-pc-windows-msvc
-            artifact: release-windows-x86_64
-          - arch: aarch64
-            runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            artifact: release-windows-aarch64
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -238,10 +202,9 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           cache: "true"
-          cache-key: release-${{ matrix.target }}
+          cache-key: release-x86_64-pc-windows-msvc
 
       - name: Validate PowerShell installer
-        if: matrix.arch == 'x86_64'
         shell: pwsh
         run: |
           $tokens = $null
@@ -260,7 +223,7 @@ jobs:
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-          EXPECTED_TARGET: ${{ matrix.target }}
+          EXPECTED_TARGET: x86_64-pc-windows-msvc
         run: >-
           python scripts/release.py
           --version "$env:RELEASE_VERSION"
@@ -269,7 +232,7 @@ jobs:
       - name: Upload Windows artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ${{ matrix.artifact }}
+          name: release-windows-x86_64
           path: dist/
           if-no-files-found: error
           compression-level: 0
@@ -315,11 +278,8 @@ jobs:
 
           expected_archives=(
             "moli-x86_64-unknown-linux-gnu.tar.gz"
-            "moli-aarch64-unknown-linux-gnu.tar.gz"
-            "moli-x86_64-apple-darwin.tar.gz"
             "moli-aarch64-apple-darwin.tar.gz"
             "moli-x86_64-pc-windows-msvc.zip"
-            "moli-aarch64-pc-windows-msvc.zip"
           )
           for archive in "${expected_archives[@]}"; do
             test -f "dist/$archive"
@@ -329,8 +289,8 @@ jobs:
           sh -n dist/moli-installer.sh
 
           artifact_count=$(find dist -maxdepth 1 -type f | wc -l)
-          if [[ "$artifact_count" -ne 8 ]]; then
-            echo "Expected 8 release assets, found $artifact_count." >&2
+          if [[ "$artifact_count" -ne 5 ]]; then
+            echo "Expected 5 release assets, found $artifact_count." >&2
             find dist -maxdepth 1 -type f -print >&2
             exit 1
           fi
