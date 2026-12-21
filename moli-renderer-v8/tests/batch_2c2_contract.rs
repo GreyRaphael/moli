@@ -55,7 +55,7 @@ async fn eval_string(page: &RendererPageHandle, expression: &str) -> Result<Stri
 }
 
 #[tokio::test]
-async fn pre_resolve_dfs_preserves_bloom_descendant_rules_and_sibling_sharing() -> Result<()> {
+async fn pre_resolve_bfs_preserves_bloom_descendant_rules_and_cousin_sharing() -> Result<()> {
     let html = r#"<!doctype html>
 <html>
 <head>
